@@ -116,13 +116,13 @@ Because every protocol engine (`AncsProtocol`, `AmsProtocol`, `BridgeFilter`, `H
 
 | Test Suite | Scope | Checks |
 |---|---|---:|
-| `ProtocolTest` | ANCS 8-byte LE framing, MTU chunk reassembly, UTF-8 emoji, AMS, Quiet Hours | **45** |
-| `CoreHardeningTest` | Reconnect backoff/jitter, Broadcom cache statuses, RPA auth retry, Find iPhone, Tile/Complication formatters | **80** |
-| `HidShutterTest` | 82-byte HID descriptor balance, Report IDs 1 & 2, consumer/keyboard frames, burst bounds | **39** |
-| `FitnessAndQrTest` | ISO QR Versions 1–5 zigzag decode, GF(256) RS zero-syndrome, Haversine, GPX 1.1, CSV, token & traversal security | **2,620** |
-| `MemoStoreTest` | Hand-rolled JSON escaping/UTF-8 round-trip, checklists, `.m4a` cleanup, path traversal guard | **53** |
-| `LoraKissTest` (`OffGrid Watch`) | KISS `FEND/FESC` escape/reassembly, RSSI/SNR stats, `C:`/`P:`/Reticulum chat frames, FCC DTS config | **51** |
-| **Total** | **Both Wear OS Apps** | **2,888** |
+| `ProtocolTest` | ANCS 8-byte LE framing, MTU chunk reassembly, stray-chunk recovery, UTF-8 emoji, AMS, Quiet Hours | **65** |
+| `CoreHardeningTest` | 31-byte ADV/scan-response fit, reconnect backoff/jitter, Broadcom cache statuses, RPA auth retry, cold-process Tile/Complication safety | **97** |
+| `HidShutterTest` | 82-byte HID descriptor balance, Report IDs 1 & 2, Classic vs BLE-only device filtering, burst bounds | **45** |
+| `FitnessAndQrTest` | ISO QR Versions 1–5 (verified 0-mismatch across 200 payloads), multi-client HTTP concurrency, LAN IP scoring, GPX `<trkseg>` pause splits | **2,715** |
+| `MemoStoreTest` | Hand-rolled JSON escaping/UTF-8 round-trip, `.m4a.part` safe recording, checklists, `.tmp` cleanup, path traversal guard | **77** |
+| `LoraKissTest` (`OffGrid Watch`) | KISS `FEND/FESC` escape/reassembly, oversized frame drop, Reticulum chat/DM/channel filtering, FCC DTS config | **68** |
+| **Total** | **Both Wear OS Apps** | **3,067** |
 
 Final validated Google Play App Bundle sizes:
 - **`iWear Link Pro v2.0.0`:** `2.1 MB` `.aab` (includes Jetpack Tiles + Watch Face Complications)
@@ -149,8 +149,8 @@ Both apps are open-source and available right now via our signed F-Droid reposit
 - **F-Droid Repository Page (with QR code & 1-tap add):** [https://keptlive.github.io/iwear-fdroid/](https://keptlive.github.io/iwear-fdroid/)
 - **F-Droid Repo URL:** `https://keptlive.github.io/iwear-fdroid/repo`
 - **SHA-256 Fingerprint:** `57CF9202718690C424103C15DC8D52260E67A9E2087E4070EBB14B0F4875988B`
-- **iWear Link Pro Source & APK Release (`v2.0.0`):** [https://github.com/keptlive/iwear-link](https://github.com/keptlive/iwear-link)
-- **OffGrid Watch Source & APK Release (`v1.0.0`):** [https://github.com/keptlive/offgrid-watch](https://github.com/keptlive/offgrid-watch)
+- **iWear Link Pro Source & APK Release (`v2.1.0`):** [https://github.com/keptlive/iwear-link](https://github.com/keptlive/iwear-link)
+- **OffGrid Watch Source & APK Release (`v1.1.0`):** [https://github.com/keptlive/offgrid-watch](https://github.com/keptlive/offgrid-watch)
 
 ---
 

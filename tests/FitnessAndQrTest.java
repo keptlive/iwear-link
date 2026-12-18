@@ -2,9 +2,23 @@ import com.iwearlink.watch.FitnessTrackerEngine;
 import com.iwearlink.watch.LocalWifiPortalServer;
 import com.iwearlink.watch.QrMatrix;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Host JVM unit tests for Module 3:
@@ -30,11 +44,14 @@ public final class FitnessAndQrTest {
         if (!cond) throw new AssertionError("FAILED: " + what);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         testQrMatrixAllVersions();
         testQrMatrixErrors();
         testFitnessMathAndExport();
+        testGpxMultiSegmentAndMonotonicDistance();
         testPortalSecurityHelpers();
+        testLanInterfaceScoring();
+        testMultiClientPortalAndMemoFiltering();
         System.out.println("IWEAR_FITNESS_QR_VERIFIED checks=" + checks);
     }
 
@@ -377,5 +394,305 @@ public final class FitnessAndQrTest {
             check(LocalWifiPortalServer.sanitizeFilename(bad) == null,
                     "unsafe filename rejected: " + bad);
         }
+    }
+
+    // ------------------------------------------------------------------ 4. Audit #3 Regressions
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = haystack.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    private static void testGpxMultiSegmentAndMonotonicDistance() {
+        long t0 = 1797620400000L; // 2026-12-18T19:00:00Z
+        List<FitnessTrackerEngine.TrackPoint> pts = Arrays.asList(
+                new FitnessTrackerEngine.TrackPoint(t0, 37.774900, -122.419400, 10.0, 138, false),
+                new FitnessTrackerEngine.TrackPoint(t0 + 60_000L, 37.775900, -122.419400, 11.0, 144, false),
+                new FitnessTrackerEngine.TrackPoint(t0 + 180_000L, Double.NaN, Double.NaN, 0.0, 130, false),
+                // Pause break -> newSegment = true starts a second <trkseg>
+                new FitnessTrackerEngine.TrackPoint(t0 + 420_000L, 37.780000, -122.425000, 15.0, 146, true),
+                new FitnessTrackerEngine.TrackPoint(t0 + 480_000L, 37.781000, -122.425000, 16.0, 152, false)
+        );
+        // Wall clock span is 15 min (900s), active moving time is 10 min (600s)
+        FitnessTrackerEngine.WorkoutRecord w = new FitnessTrackerEngine.WorkoutRecord(
+                "run_pause_seg", "Run", t0, t0 + 900_000L, 600_000L,
+                1800, 145, 152, 2000.0, pts);
+
+        check(w.endMs - w.startMs == 900_000L, "wall-clock endMs preserved");
+        check(w.durationMs() == 600_000L, "activeDurationMs used by durationMs()");
+        check("5:00 /km".equals(FitnessTrackerEngine.formatPacePerKm(w.distanceM, w.durationMs())),
+                "pace uses activeDurationMs (5:00 /km for 2km in 10min)");
+
+        String gpx = FitnessTrackerEngine.toGpx(w);
+        check(countOccurrences(gpx, "<trkseg>") == 2, "GPX emits 2 <trkseg> blocks across pause");
+        check(countOccurrences(gpx, "</trkseg>") == 2, "GPX closes 2 </trkseg> blocks across pause");
+        int firstClose = gpx.indexOf("</trkseg>");
+        int pt2Pos = gpx.indexOf("lat=\"37.775900\"");
+        int pt3Pos = gpx.indexOf("lat=\"37.780000\"");
+        check(pt2Pos > 0 && pt2Pos < firstClose, "pre-pause point inside 1st <trkseg>");
+        check(pt3Pos > firstClose, "post-pause point inside 2nd <trkseg>");
+
+        // JSON round-trip preserves activeDurationMs and newSegment flags
+        String json = FitnessTrackerEngine.workoutToJson(w);
+        FitnessTrackerEngine.WorkoutRecord back = FitnessTrackerEngine.workoutFromJson(json);
+        check(back != null, "multi-segment JSON round-trip parsed");
+        check(back.endMs == t0 + 900_000L, "JSON round-trip preserves wall-clock endMs");
+        check(back.durationMs() == 600_000L, "JSON round-trip preserves activeDurationMs");
+        check(!back.points.get(0).newSegment && back.points.get(3).newSegment,
+                "JSON round-trip preserves TrackPoint.newSegment");
+        String gpxBack = FitnessTrackerEngine.toGpx(back);
+        check(countOccurrences(gpxBack, "<trkseg>") == 2, "GPX after JSON round-trip keeps 2 <trkseg>");
+
+        // Leading newSegment=true on very first GPS point must not emit an empty leading <trkseg>
+        List<FitnessTrackerEngine.TrackPoint> leadPts = Arrays.asList(
+                new FitnessTrackerEngine.TrackPoint(t0, 37.774900, -122.419400, 10.0, 130, true),
+                new FitnessTrackerEngine.TrackPoint(t0 + 10_000L, 37.775100, -122.419400, 10.0, 132, false)
+        );
+        FitnessTrackerEngine.WorkoutRecord leadW = new FitnessTrackerEngine.WorkoutRecord(
+                "lead_seg", "Walk", t0, t0 + 60_000L, 50, 131, 132, 30.0, leadPts);
+        check(countOccurrences(FitnessTrackerEngine.toGpx(leadW), "<trkseg>") == 1,
+                "leading newSegment=true does not emit empty <trkseg>");
+
+        // Monotonic pre-GPS distance math: indoor stride snapshot preserved on GPS lock
+        double d0 = FitnessTrackerEngine.computeLiveDistanceM(0, 0.0, 0.0, "Run", 0);
+        double d1 = FitnessTrackerEngine.computeLiveDistanceM(0, 0.0, 0.0, "Run", 200);
+        check(d0 == 0.0 && Math.abs(d1 - 190.0) < 1e-6, "pre-GPS Run 200 steps == 190.0m");
+        // Snapshot preGpsDistanceM = d1 when first GPS fix locks (gpsPointCount == 1, gpsDistanceM == 0)
+        double dLock = FitnessTrackerEngine.computeLiveDistanceM(1, d1, 0.0, "Run", 200);
+        check(Math.abs(dLock - 190.0) < 1e-6 && dLock >= d1,
+                "first GPS lock preserves pre-GPS distance monotonically");
+        // After GPS tracks 42.5m outdoors, total distance = preGpsDistanceM + gpsDistanceM
+        double dMove = FitnessTrackerEngine.computeLiveDistanceM(2, d1, 42.5, "Run", 260);
+        check(Math.abs(dMove - 232.5) < 1e-6 && dMove > dLock,
+                "post-lock GPS distance adds on top of preGpsDistanceM monotonically");
+        check(Math.abs(FitnessTrackerEngine.computeStrideDistanceM("Walk", 100) - 72.0) < 1e-6,
+                "Walk stride 0.72m");
+        check(Math.abs(FitnessTrackerEngine.computeStrideDistanceM("Hike", 100) - 70.0) < 1e-6,
+                "Hike stride 0.70m");
+        check(FitnessTrackerEngine.computeStrideDistanceM("Cycle", 100) == 0.0,
+                "Cycle stride 0.0m");
+    }
+
+    private static void testLanInterfaceScoring() {
+        String[] rejected = {
+                null, "", "lo", "lo0",
+                "rmnet", "rmnet0", "rmnet_data0", "v4-rmnet_data0", "r_rmnet_data0",
+                "ccmni0", "tun0", "tun1", "ppp0", "dummy0",
+                "bt-pan", "bnep0", "p2p0", "p2p-wlan0-0"
+        };
+        for (String ifName : rejected) {
+            check(LocalWifiPortalServer.scoreInterfaceForLan(ifName, true) < 0,
+                    "reject non-LAN interface (site-local): " + ifName);
+            check(LocalWifiPortalServer.scoreInterfaceForLan(ifName, false) < 0,
+                    "reject non-LAN interface (non-site-local): " + ifName);
+        }
+
+        int wlanLocal = LocalWifiPortalServer.scoreInterfaceForLan("wlan0", true);
+        int wlanPub   = LocalWifiPortalServer.scoreInterfaceForLan("wlan0", false);
+        int ethLocal  = LocalWifiPortalServer.scoreInterfaceForLan("eth0", true);
+        int ethPub    = LocalWifiPortalServer.scoreInterfaceForLan("eth0", false);
+        check(wlanLocal > 0 && wlanPub > 0 && ethLocal > 0 && ethPub > 0,
+                "valid LAN interfaces return > 0");
+        check(wlanLocal > wlanPub, "site-local wlan0 outscores non-site-local wlan0");
+        check(wlanLocal > ethLocal && ethLocal > ethPub, "wlan0 preferred over eth0");
+    }
+
+    private static void testMultiClientPortalAndMemoFiltering() throws Exception {
+        // Static internal/temp filename filter checks
+        check(LocalWifiPortalServer.isInternalOrTempMemoFile("memos_index.json"),
+                "memos_index.json flagged internal");
+        check(LocalWifiPortalServer.isInternalOrTempMemoFile("checklists.json"),
+                "checklists.json flagged internal");
+        check(LocalWifiPortalServer.isInternalOrTempMemoFile("MEMOS_INDEX.JSON"),
+                "uppercase MEMOS_INDEX.JSON flagged internal");
+        check(LocalWifiPortalServer.isInternalOrTempMemoFile("rec_01.m4a.part"),
+                ".part file flagged temp");
+        check(LocalWifiPortalServer.isInternalOrTempMemoFile("checklists.txt.tmp"),
+                ".tmp file flagged temp");
+        check(!LocalWifiPortalServer.isInternalOrTempMemoFile("memo_01.m4a"),
+                "valid .m4a allowed");
+        check(!LocalWifiPortalServer.isInternalOrTempMemoFile("voice_01.wav"),
+                "valid .wav allowed");
+        check(!LocalWifiPortalServer.isInternalOrTempMemoFile("checklists.txt"),
+                "valid checklists.txt allowed");
+
+        Path tmpRoot = Files.createTempDirectory("iwear-portal-test");
+        File rootDir = tmpRoot.toFile();
+        File memosDir = new File(rootDir, "memos");
+        File workoutsDir = new File(rootDir, "workouts");
+        check(memosDir.mkdirs() && workoutsDir.mkdirs(), "created temp test dirs");
+
+        // Populate memos directory with valid, internal, partial, and 0-byte files
+        Files.write(new File(memosDir, "memos_index.json").toPath(),
+                "{\"memos\":[]}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(memosDir, "checklists.json").toPath(),
+                "{\"items\":[]}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(memosDir, "inprogress.m4a.part").toPath(),
+                "partial-data".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(memosDir, "empty_zero.m4a").toPath(), new byte[0]);
+        Files.write(new File(memosDir, "voice_clip.wav").toPath(),
+                "RIFF01234567WAVE".getBytes(StandardCharsets.ISO_8859_1));
+        Files.write(new File(memosDir, "checklists.txt").toPath(),
+                "- [ ] Buy watch strap\n".getBytes(StandardCharsets.UTF_8));
+
+        // Populate workout with space in ID to verify percentEncodePathSegment in HTML links
+        long t0 = 1797620400000L;
+        FitnessTrackerEngine.WorkoutRecord sampleW = new FitnessTrackerEngine.WorkoutRecord(
+                "morning run 1", "Run", t0, t0 + 300_000L, 600, 140, 155, 1000.0,
+                Arrays.asList(new FitnessTrackerEngine.TrackPoint(t0, 37.7749, -122.4194, 10.0, 140)));
+        Files.write(new File(workoutsDir, "morning run 1.json").toPath(),
+                FitnessTrackerEngine.workoutToJson(sampleW).getBytes(StandardCharsets.UTF_8));
+
+        LocalWifiPortalServer portal = LocalWifiPortalServer.createForTesting(rootDir);
+        ExecutorService clientPool = Executors.newFixedThreadPool(3);
+        Socket idleClient = null;
+        try {
+            String url = portal.startPortal();
+            check(url != null && portal.isRunning(), "test portal started");
+            int port = portal.getPort();
+            String tok = portal.getToken();
+            check(port > 0 && tok != null && tok.length() == 6, "bound port and 6-hex token");
+
+            // Client 1: connect & remain completely idle (would block single-threaded server for 5s!)
+            idleClient = new Socket();
+            idleClient.connect(new InetSocketAddress("127.0.0.1", port), 1500);
+            idleClient.setSoTimeout(3000);
+
+            // Launch Client 2 (HTML index) and Client 3 (case-insensitive Range GET) in parallel
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
+            long tStart = System.nanoTime();
+
+            Future<String> htmlFuture = clientPool.submit(() -> {
+                ready.countDown();
+                go.await(2, TimeUnit.SECONDS);
+                return sendHttpRequest(port, "GET /?t=" + tok + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            });
+            Future<String> rangeFuture = clientPool.submit(() -> {
+                ready.countDown();
+                go.await(2, TimeUnit.SECONDS);
+                return sendHttpRequest(port,
+                        "GET /memo/voice_clip.wav?t=" + tok + " HTTP/1.1\r\n"
+                                + "Host: localhost\r\n"
+                                + "Range: BYTES=4-7\r\n\r\n");
+            });
+
+            check(ready.await(2, TimeUnit.SECONDS), "parallel test clients ready");
+            go.countDown();
+
+            String htmlResp = htmlFuture.get(2500, TimeUnit.MILLISECONDS);
+            String rangeResp = rangeFuture.get(2500, TimeUnit.MILLISECONDS);
+            long elapsedMs = (System.nanoTime() - tStart) / 1_000_000L;
+            check(elapsedMs < 2500L,
+                    "concurrent requests succeeded without deadlock while idle client held socket ("
+                            + elapsedMs + "ms)");
+
+            // Verify HTML portal content & exclusions & dynamic extension & percent-encoding
+            check(htmlResp.startsWith("HTTP/1.1 200 OK"), "HTML portal returns 200 OK");
+            check(htmlResp.contains("voice_clip.wav"), "HTML lists valid .wav memo");
+            check(htmlResp.contains("Download .wav"), "HTML uses dynamic .wav extension label");
+            check(!htmlResp.contains("Download .m4a"), "HTML does not hardcode .m4a for .wav file");
+            check(htmlResp.contains("checklists.txt"), "HTML lists checklists.txt");
+            check(htmlResp.contains("/workout/morning%20run%201.gpx?t=" + tok),
+                    "HTML percent-encodes workout ID in GPX link");
+            check(htmlResp.contains("/workout/morning%20run%201.csv?t=" + tok),
+                    "HTML percent-encodes workout ID in CSV link");
+            check(!htmlResp.contains("memos_index.json"), "HTML excludes memos_index.json");
+            check(!htmlResp.contains("checklists.json"), "HTML excludes checklists.json");
+            check(!htmlResp.contains("inprogress.m4a.part"), "HTML excludes *.part file");
+            check(!htmlResp.contains("empty_zero.m4a"), "HTML excludes 0-byte file");
+
+            // Verify case-insensitive Range: BYTES=4-7 partial content
+            check(rangeResp.startsWith("HTTP/1.1 206 Partial Content"),
+                    "case-insensitive Range returns 206 Partial Content");
+            check(rangeResp.contains("Content-Range: bytes 4-7/16"),
+                    "206 Content-Range matches bytes 4-7/16");
+            check(rangeResp.endsWith("\r\n\r\n0123"), "206 body delivers exact requested 4 bytes");
+
+            // Verify direct route exclusions for internal, .part, and 0-byte files
+            String idxResp = sendHttpRequest(port,
+                    "GET /memo/memos_index.json?t=" + tok + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(idxResp.startsWith("HTTP/1.1 403 Forbidden"), "direct memos_index.json returns 403");
+
+            String chkJsonResp = sendHttpRequest(port,
+                    "GET /memo/checklists.json?t=" + tok + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(chkJsonResp.startsWith("HTTP/1.1 403 Forbidden"), "direct checklists.json returns 403");
+
+            String partResp = sendHttpRequest(port,
+                    "GET /memo/inprogress.m4a.part?t=" + tok + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(partResp.startsWith("HTTP/1.1 403 Forbidden"), "direct .part file returns 403");
+
+            String zeroResp = sendHttpRequest(port,
+                    "GET /memo/empty_zero.m4a?t=" + tok + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(zeroResp.startsWith("HTTP/1.1 404 Not Found"), "direct 0-byte file returns 404");
+
+            String chkTxtResp = sendHttpRequest(port,
+                    "GET /memo/checklists.txt?t=" + tok + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(chkTxtResp.startsWith("HTTP/1.1 200 OK") && chkTxtResp.contains("Buy watch strap"),
+                    "direct checklists.txt returns 200 OK with content");
+
+            String badTokResp = sendHttpRequest(port,
+                    "GET /?t=000000 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(badTokResp.startsWith("HTTP/1.1 403 Forbidden"), "invalid token returns 403");
+
+            // Stopping the portal must cleanly close tracked active idle client sockets
+            portal.stopPortal();
+            check(!portal.isRunning(), "portal stopped cleanly");
+            boolean idleClosed = false;
+            try {
+                int r = idleClient.getInputStream().read();
+                idleClosed = (r == -1);
+            } catch (IOException expectedOnClose) {
+                idleClosed = true;
+            }
+            check(idleClosed, "stopPortal() closed tracked active idle client socket");
+
+            // Restarting portal creates a working fresh session
+            String url2 = portal.startPortal();
+            check(url2 != null && portal.isRunning(), "portal restarted cleanly");
+            String ok2 = sendHttpRequest(portal.getPort(),
+                    "GET /?t=" + portal.getToken() + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            check(ok2.startsWith("HTTP/1.1 200 OK"), "restarted portal serves 200 OK");
+        } finally {
+            portal.stopPortal();
+            if (idleClient != null) {
+                try { idleClient.close(); } catch (IOException ignored) {}
+            }
+            clientPool.shutdownNow();
+            deleteRecursively(rootDir);
+        }
+    }
+
+    private static String sendHttpRequest(int port, String rawReq) throws IOException {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", port), 1500);
+            s.setSoTimeout(2500);
+            OutputStream out = s.getOutputStream();
+            out.write(rawReq.getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+            InputStream in = s.getInputStream();
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            int n;
+            while ((n = in.read(chunk)) != -1) {
+                buf.write(chunk, 0, n);
+            }
+            return new String(buf.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void deleteRecursively(File f) {
+        if (f == null || !f.exists()) return;
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (File c : children) deleteRecursively(c);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 }

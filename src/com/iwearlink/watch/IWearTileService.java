@@ -115,30 +115,30 @@ public final class IWearTileService extends TileService {
                         LayoutElementBuilders.FONT_WEIGHT_BOLD, "tile_shutter", "shutter"))
                 .build();
 
-        // Row 2: Media + Fit + Memo
+        // Row 2: Media + Fit + Memo (compact round-safe widths for 192dp watch faces)
         LayoutElementBuilders.Row row2 = new LayoutElementBuilders.Row.Builder()
                 .setWidth(DimensionBuilders.wrap())
                 .setHeight(DimensionBuilders.wrap())
                 .setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_CENTER)
                 .addContent(actionPill(
-                        "Media", 52f, 33f, 16.5f,
+                        "Media", 48f, 33f, 16.5f,
                         COL_CARD, COL_LINE, COL_WHITE, 10.5f,
                         LayoutElementBuilders.FONT_WEIGHT_BOLD, "tile_media", "media"))
-                .addContent(hSpacer(5f))
+                .addContent(hSpacer(4f))
                 .addContent(actionPill(
-                        "Fit", 46f, 33f, 16.5f,
+                        "Fit", 42f, 33f, 16.5f,
                         COL_CARD, COL_LINE, COL_EMERALD, 10.5f,
                         LayoutElementBuilders.FONT_WEIGHT_BOLD, "tile_fit", "fitness"))
-                .addContent(hSpacer(5f))
+                .addContent(hSpacer(4f))
                 .addContent(actionPill(
-                        "Memo", 52f, 33f, 16.5f,
+                        "Memo", 48f, 33f, 16.5f,
                         COL_CARD, COL_LINE, COL_WHITE, 10.5f,
                         LayoutElementBuilders.FONT_WEIGHT_BOLD, "tile_memo", "memo"))
                 .build();
 
         // Bottom subtle link pill: Setup
         LayoutElementBuilders.LayoutElement setupPill = actionPill(
-                "Setup", 72f, 24f, 12f,
+                "Setup", 72f, 28f, 14f,
                 COL_CARD, COL_LINE, COL_MUTED, 10f,
                 LayoutElementBuilders.FONT_WEIGHT_MEDIUM, "tile_setup", "setup");
 
@@ -149,11 +149,11 @@ public final class IWearTileService extends TileService {
                 .addContent(text("iWear Link Pro", 13.5f, COL_WHITE, LayoutElementBuilders.FONT_WEIGHT_BOLD))
                 .addContent(vSpacer(2f))
                 .addContent(statusBox)
-                .addContent(vSpacer(8f))
-                .addContent(row1)
                 .addContent(vSpacer(6f))
+                .addContent(row1)
+                .addContent(vSpacer(5f))
                 .addContent(row2)
-                .addContent(vSpacer(7f))
+                .addContent(vSpacer(6f))
                 .addContent(setupPill)
                 .build();
 

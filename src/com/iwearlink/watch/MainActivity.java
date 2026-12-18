@@ -9,11 +9,16 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -22,6 +27,8 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,16 +36,12 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Round-screen AMOLED Wear OS interface for iWear Link Pro v2.0.0.
+ * Round-screen AMOLED Wear OS interface for iWear Link Pro v2.1.0.
  *
- * Pure black (#000000) edge-to-edge canvas with circular safe insets and horizontally scrollable
- * quick-switch tabs across the complete iPhone independence suite:
- *  - Alerts  : Apple ANCS notification inbox, 3-step pairing hero, and tap-to-inspect actions
- *  - Media   : Apple AMS Now Playing (track/artist, play/pause, skip, volume)
- *  - Shutter : Zero-iOS-app Bluetooth HID Camera Shutter, self-timer, burst, and slide remote
- *  - Fit     : Standalone Heart Rate, Steps & GPS workout recorder + Wi-Fi Safari GPX/CSV QR export
- *  - Memo    : Offline .m4a wrist voice recorder & quick checklists + Wi-Fi Safari QR transfer
- *  - Setup   : Pairing, Find My iPhone ping, Quiet Hours, per-app mute list, diagnostics & OffGrid Watch suite link
+ * Pure black (#000000) edge-to-edge canvas with circular-safe insets, rotary bezel/crown support,
+ * full-screen centered Wi-Fi QR transfer overlay, Android 15 predictive back handling, lazy
+ * Bluetooth HID lifecycle (preserving the iPhone's virtual keyboard outside the Shutter tab),
+ * and automatic keep-screen-on protection during voice recordings, countdowns, and QR scanning.
  */
 public final class MainActivity extends Activity implements IosBridgeEngine.Listener {
 
@@ -46,6 +49,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     public static final String EXTRA_FROM_SUITE = "com.iwearlink.watch.EXTRA_FROM_SUITE";
     private static final String OFFGRID_PACKAGE = "com.iwearlink.offgrid";
     private static final String OFFGRID_EXTRA_FROM_SUITE = "com.iwearlink.offgrid.EXTRA_FROM_SUITE";
+    private static final String STATE_ACTIVE_TAB = "active_tab";
 
     private static final int REQ_BT_PERMS      = 401;
     private static final int REQ_FITNESS_PERMS = 402;
@@ -78,11 +82,36 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     private AncsProtocol.NotificationDetail inspectedNotif = null;
     private boolean pendingStartPairAfterPerm = false;
     private boolean pendingShutterAfterPerm = false;
+    private boolean cachedOffGridInstalled = false;
+    private boolean wifiQrVisible = false;
+    private String lastQrOverlayUrl = "";
+    private int lastAlertsSignature = 0;
+    private int lastKnownAppsSignature = 0;
+
+    // Android 13–15 predictive back callback (registered only when overlay or detail is open)
+    private Object backInvokedCallbackObj = null;
+    private boolean backCallbackRegistered = false;
 
     // Modular Pro tab controllers
     private ShutterPaneBuilder shutterBuilder;
     private FitnessPaneBuilder fitnessBuilder;
     private MemoPaneBuilder memoBuilder;
+
+    // Keep-screen-on & Wi-Fi portal listeners
+    private final LocalWifiPortalServer.Listener portalListener = () -> runOnUiThreadSafe(() -> {
+        if (!wifiQrVisible) return;
+        LocalWifiPortalServer srv = LocalWifiPortalServer.get(this);
+        if (!srv.isRunning()) {
+            closeWifiTransferOverlay(false);
+        } else {
+            String curUrl = srv.getShareUrl();
+            if (curUrl != null && !curUrl.equals(lastQrOverlayUrl)) {
+                renderWifiQrOverlayContent(curUrl, srv.hasWifiLanIp());
+            }
+        }
+    });
+    private final VoiceMemoEngine.Listener memoWakeListener = () -> runOnUiThreadSafe(this::updateKeepScreenOn);
+    private final CameraShutterEngine.Listener shutterWakeListener = () -> runOnUiThreadSafe(this::updateKeepScreenOn);
 
     // Shared chrome
     private HorizontalScrollView navScroll;
@@ -115,20 +144,37 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         super.onCreate(savedInstanceState);
         engine = IosBridgeEngine.get(this);
 
+        if (savedInstanceState != null) {
+            activeTab = savedInstanceState.getInt(STATE_ACTIVE_TAB, TAB_ALERTS);
+        }
+
         shutterBuilder = new ShutterPaneBuilder(this, () -> {
             pendingShutterAfterPerm = true;
-            requestBluetoothPermissionsOnly();
+            requestBluetoothConnectPermissionForShutter();
         });
-        fitnessBuilder = new FitnessPaneBuilder(this, this::requestFitnessPermissions);
-        memoBuilder = new MemoPaneBuilder(this, this::requestMicPermission, this::openWifiTransferOverlay);
+        fitnessBuilder = new FitnessPaneBuilder(
+                this,
+                this::requestFitnessPermissions,
+                this::openWifiTransferOverlay);
+        memoBuilder = new MemoPaneBuilder(
+                this,
+                this::requestMicPermission,
+                this::openWifiTransferOverlay);
 
         setContentView(buildRootLayout());
-        selectTab(TAB_ALERTS);
+        cachedOffGridInstalled = isOffGridWatchInstalled();
+        selectTab(activeTab);
         handleLaunchIntent(getIntent());
 
-        if (hasAllBluetoothPermissions() && engine.autoReconnect && engine.hasPairedIphone()) {
+        if (hasCoreBlePermissions() && engine.autoReconnect && engine.hasPairedIphone()) {
             AncsBridgeService.start(this, false);
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_ACTIVE_TAB, activeTab);
     }
 
     @Override
@@ -140,18 +186,28 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
 
     private void handleLaunchIntent(Intent intent) {
         if (intent == null) return;
+        boolean hasUid = intent.hasExtra(AncsBridgeService.EXTRA_UID);
         long uid = intent.getLongExtra(AncsBridgeService.EXTRA_UID, -1L);
-        if (uid >= 0) {
+        String tabExtra = intent.getStringExtra(EXTRA_TAB);
+
+        if (hasUid && uid >= 0) {
+            closeWifiTransferOverlay(false);
             for (AncsProtocol.NotificationDetail d : engine.notifications) {
                 if (d.uid == uid) {
                     inspectedNotif = d;
+                    lastAlertsSignature = 0;
                     selectTab(TAB_ALERTS);
+                    syncBackNavigationCallback();
                     return;
                 }
             }
+            inspectedNotif = null;
+            selectTab(TAB_ALERTS);
+            return;
         }
-        String tabExtra = intent.getStringExtra(EXTRA_TAB);
         if (tabExtra != null && !tabExtra.isEmpty()) {
+            closeWifiTransferOverlay(false);
+            inspectedNotif = null;
             switch (tabExtra.toLowerCase(Locale.US)) {
                 case "alerts":  selectTab(TAB_ALERTS);  break;
                 case "media":   selectTab(TAB_MEDIA);   break;
@@ -169,32 +225,142 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     @Override
     protected void onResume() {
         super.onResume();
+        cachedOffGridInstalled = isOffGridWatchInstalled();
         engine.addListener(this);
+        LocalWifiPortalServer.get(this).addListener(portalListener);
+        VoiceMemoEngine.get(this).addListener(memoWakeListener);
+        CameraShutterEngine.get(this).addListener(shutterWakeListener);
+
+        shutterBuilder.onResume();
+        fitnessBuilder.onResume();
+        memoBuilder.onResume();
+
+        if (wifiQrVisible) {
+            LocalWifiPortalServer srv = LocalWifiPortalServer.get(this);
+            if (!srv.isRunning()) {
+                closeWifiTransferOverlay(false);
+            } else {
+                renderWifiQrOverlayContent(srv.getShareUrl(), srv.hasWifiLanIp());
+            }
+        } else {
+            focusActiveScrollView();
+        }
+        syncBackNavigationCallback();
+        updateKeepScreenOn();
         refreshUi();
     }
 
     @Override
     protected void onPause() {
         engine.removeListener(this);
+        LocalWifiPortalServer.get(this).removeListener(portalListener);
+        VoiceMemoEngine.get(this).removeListener(memoWakeListener);
+        CameraShutterEngine.get(this).removeListener(shutterWakeListener);
+
+        shutterBuilder.onPause();
+        fitnessBuilder.onPause();
+        memoBuilder.onPause();
+        memoBuilder.hideKeyboard();
+        unregisterBackNavigationCallback();
         super.onPause();
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        // On Wear OS 3/4/5, screen sleep silences mic input without a mic FGS; cleanly finalize & save clip.
+        if (!isChangingConfigurations()) {
+            VoiceMemoEngine.get(this).stopRecordingIfActive();
+        }
+    }
+
+    @Override
     protected void onDestroy() {
+        unregisterBackNavigationCallback();
         if (shutterBuilder != null) shutterBuilder.onDestroy();
         if (fitnessBuilder != null) fitnessBuilder.onDestroy();
         if (memoBuilder != null) memoBuilder.onDestroy();
         super.onDestroy();
     }
 
+    // ------------------------------------------------------------------ Back Navigation (API 30–35)
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (handleBackNavigation()) return;
+        super.onBackPressed();
+    }
+
+    private boolean handleBackNavigation() {
+        if (wifiQrVisible) {
+            closeWifiTransferOverlay(false);
+            return true;
+        }
+        if (inspectedNotif != null) {
+            inspectedNotif = null;
+            lastAlertsSignature = 0;
+            refreshAlertsPane();
+            syncBackNavigationCallback();
+            return true;
+        }
+        return false;
+    }
+
+    private void syncBackNavigationCallback() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        boolean needIntercept = wifiQrVisible || inspectedNotif != null;
+        if (needIntercept && !backCallbackRegistered) {
+            OnBackInvokedCallback cb = this::handleBackNavigation;
+            backInvokedCallbackObj = cb;
+            try {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+                backCallbackRegistered = true;
+            } catch (Throwable ignored) {}
+        } else if (!needIntercept && backCallbackRegistered) {
+            unregisterBackNavigationCallback();
+        }
+    }
+
+    private void unregisterBackNavigationCallback() {
+        if (Build.VERSION.SDK_INT >= 33 && backCallbackRegistered && backInvokedCallbackObj instanceof OnBackInvokedCallback) {
+            try {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                        (OnBackInvokedCallback) backInvokedCallbackObj);
+            } catch (Throwable ignored) {}
+        }
+        backCallbackRegistered = false;
+        backInvokedCallbackObj = null;
+    }
+
+    private void updateKeepScreenOn() {
+        boolean keep = wifiQrVisible
+                || VoiceMemoEngine.get(this).isRecordingActive()
+                || CameraShutterEngine.get(this).isCountdownOrBurstActive();
+        if (keep) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
     // ------------------------------------------------------------------ Layout
 
     private View buildRootLayout() {
-        int sidePad = dp(16);
+        boolean isRound = getResources().getConfiguration().isScreenRound();
+        int sidePad = dp(isRound ? 18 : 12);
+        int topPad = dp(isRound ? 20 : 10);
+        int chromeSideMargin = dp(isRound ? 16 : 6);
+
+        // Outer full-screen FrameLayout so wifiQrOverlay covers nav + status bar cleanly inside circular bezel
+        FrameLayout outer = new FrameLayout(this);
+        outer.setBackgroundColor(C_BG);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
-        root.setPadding(sidePad, dp(15), sidePad, dp(10));
+        root.setPadding(sidePad, topPad, sidePad, dp(10));
 
         // 1. Circular-safe horizontally scrollable Pro tab bar
         navScroll = new HorizontalScrollView(this);
@@ -204,17 +370,19 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setGravity(Gravity.CENTER_VERTICAL);
-        nav.setPadding(dp(8), 0, dp(8), 0);
+        nav.setPadding(dp(4), 0, dp(4), 0);
 
         String[] labels = {"Alerts", "Media", "Shutter", "Fit", "Memo", "Setup"};
         for (int i = 0; i < TAB_COUNT; i++) {
             final int idx = i;
             Button b = makePillButton(labels[i], C_CARD, C_MUTED, 10.5f);
-            b.setPadding(dp(10), dp(5), dp(10), dp(5));
+            b.setPadding(dp(9), dp(5), dp(9), dp(5));
             b.setSingleLine(true);
+            b.setFocusable(false); // Prevent top nav pills from stealing rotary bezel focus
             b.setOnClickListener(v -> {
                 closeWifiTransferOverlay(false);
                 inspectedNotif = null;
+                lastAlertsSignature = 0;
                 selectTab(idx);
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -227,7 +395,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
 
         LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        navLp.setMargins(dp(8), 0, dp(8), dp(5));
+        navLp.setMargins(chromeSideMargin, 0, chromeSideMargin, dp(5));
         root.addView(navScroll, navLp);
 
         // 2. Compact live iOS connection status pill
@@ -250,10 +418,10 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         });
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stLp.setMargins(dp(8), 0, dp(8), dp(5));
+        stLp.setMargins(chromeSideMargin, 0, chromeSideMargin, dp(5));
         root.addView(statusPill, stLp);
 
-        // 3. Active tab content container + optional shared Wi-Fi QR transfer overlay
+        // 3. Active tab content container
         contentHost = new FrameLayout(this);
         tabPanes[TAB_ALERTS]  = buildAlertsPane();
         tabPanes[TAB_MEDIA]   = buildMediaPane();
@@ -262,24 +430,30 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         tabPanes[TAB_MEMO]    = memoBuilder.build();
         tabPanes[TAB_SETUP]   = buildSetupPane();
         for (View p : tabPanes) {
+            attachRotaryScroll(p);
             contentHost.addView(p);
         }
 
+        root.addView(contentHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        outer.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 4. Full-screen root Wi-Fi QR transfer overlay (centered inside circular bezel)
         wifiQrOverlay = new FrameLayout(this);
         wifiQrOverlay.setBackgroundColor(C_BG);
         wifiQrOverlay.setVisibility(View.GONE);
-        contentHost.addView(wifiQrOverlay, new FrameLayout.LayoutParams(
+        wifiQrOverlay.setClickable(true);
+        outer.addView(wifiQrOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        root.addView(contentHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        return root;
+        return outer;
     }
 
     private View buildAlertsPane() {
         ScrollView sv = makeRoundScrollView();
         alertsContainer = new LinearLayout(this);
         alertsContainer.setOrientation(LinearLayout.VERTICAL);
-        alertsContainer.setPadding(0, dp(2), 0, dp(32));
+        alertsContainer.setPadding(0, dp(2), 0, dp(34));
         sv.addView(alertsContainer);
         return sv;
     }
@@ -376,7 +550,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         ScrollView sv = makeRoundScrollView();
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(0, dp(2), 0, dp(38));
+        col.setPadding(0, dp(2), 0, dp(40));
 
         // Connection controls
         pairBtn = makePillButton("Pair iPhone", C_CYAN, C_INK, 12.5f);
@@ -492,42 +666,102 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         return sv;
     }
 
-    // ------------------------------------------------------------------ Shared Wi-Fi QR Overlay
+    // ------------------------------------------------------------------ Shared Full-Screen Wi-Fi QR Overlay
 
     private void openWifiTransferOverlay() {
+        memoBuilder.hideKeyboard();
         LocalWifiPortalServer srv = LocalWifiPortalServer.get(this);
         String url = srv.isRunning() ? srv.getShareUrl() : srv.startPortal();
         if (url == null || url.isEmpty()) {
-            toast("Connect watch to Wi-Fi to export to iPhone");
+            toast("Unable to start local Wi-Fi portal");
             return;
         }
+        wifiQrVisible = true;
+        renderWifiQrOverlayContent(url, srv.hasWifiLanIp());
+        wifiQrOverlay.setVisibility(View.VISIBLE);
+        syncBackNavigationCallback();
+        updateKeepScreenOn();
+    }
+
+    private void renderWifiQrOverlayContent(String url, boolean hasLanIp) {
+        lastQrOverlayUrl = (url == null) ? "" : url;
         wifiQrOverlay.removeAllViews();
+
         ScrollView sv = makeRoundScrollView();
+        attachRotaryScroll(sv);
+        int side = dp(18);
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(0, dp(2), 0, dp(32));
+        wrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        wrap.setPadding(side, dp(18), side, dp(32));
 
-        View qrCard = FitnessPaneBuilder.buildQrCard(
-                this, url, "Scan on iPhone Camera", () -> closeWifiTransferOverlay(true));
-        wrap.addView(qrCard, fullWidthLp(dp(6)));
+        if (!hasLanIp) {
+            LinearLayout warn = new LinearLayout(this);
+            warn.setOrientation(LinearLayout.VERTICAL);
+            warn.setGravity(Gravity.CENTER_HORIZONTAL);
+            warn.setPadding(dp(12), dp(12), dp(12), dp(12));
+            styleRounded(warn, C_CARD, dp(14), C_AMBER);
 
-        Button hideBtn = makePillButton("Keep Running & Back", C_CARD, C_MUTED, 10.5f);
-        hideBtn.setOnClickListener(v -> closeWifiTransferOverlay(false));
-        wrap.addView(hideBtn, fullWidthLp(0));
+            TextView wt = new TextView(this);
+            wt.setText("Connect Watch to Wi-Fi");
+            wt.setTextColor(C_AMBER);
+            wt.setTextSize(12.5f);
+            wt.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+            wt.setGravity(Gravity.CENTER);
+            warn.addView(wt);
+
+            TextView wb = new TextView(this);
+            wb.setText("Join the same Wi-Fi network as your iPhone. This QR updates automatically once Wi-Fi connects.");
+            wb.setTextColor(C_MUTED);
+            wb.setTextSize(10.5f);
+            wb.setGravity(Gravity.CENTER);
+            wb.setPadding(0, dp(5), 0, dp(10));
+            warn.addView(wb);
+
+            Button wifiSettingsBtn = makePillButton("Open Wi-Fi Settings", C_CYAN, C_INK, 11.5f);
+            wifiSettingsBtn.setOnClickListener(v -> {
+                try {
+                    startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+                } catch (Throwable ignored) {
+                    toast("Open watch Settings › Connections › Wi-Fi");
+                }
+            });
+            warn.addView(wifiSettingsBtn, fullWidthLp(dp(6)));
+
+            Button stopBtn = makePillButton("Stop Portal", C_CARD_HI, C_CORAL, 11f);
+            stopBtn.setOnClickListener(v -> closeWifiTransferOverlay(true));
+            warn.addView(stopBtn, fullWidthLp(0));
+
+            wrap.addView(warn, fullWidthLp(dp(6)));
+        } else {
+            View qrCard = FitnessPaneBuilder.buildQrCard(
+                    this, url, "Scan on iPhone Camera", () -> closeWifiTransferOverlay(true));
+            wrap.addView(qrCard, fullWidthLp(dp(6)));
+
+            Button hideBtn = makePillButton("Back (Keep Running)", C_CARD, C_MUTED, 10.5f);
+            hideBtn.setOnClickListener(v -> closeWifiTransferOverlay(false));
+            wrap.addView(hideBtn, fullWidthLp(0));
+        }
 
         sv.addView(wrap);
-        wifiQrOverlay.addView(sv);
-        wifiQrOverlay.setVisibility(View.VISIBLE);
+        wifiQrOverlay.addView(sv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        sv.post(sv::requestFocus);
     }
 
     private void closeWifiTransferOverlay(boolean stopServer) {
         if (stopServer) {
             LocalWifiPortalServer.get(this).stopPortal();
         }
+        wifiQrVisible = false;
+        lastQrOverlayUrl = "";
         if (wifiQrOverlay != null) {
             wifiQrOverlay.setVisibility(View.GONE);
             wifiQrOverlay.removeAllViews();
         }
+        syncBackNavigationCallback();
+        updateKeepScreenOn();
+        focusActiveScrollView();
     }
 
     // ------------------------------------------------------------------ Sister App Link (OffGrid Watch)
@@ -562,15 +796,22 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
                 web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(web);
             } catch (Throwable ignored) {
-                toast("Search Google Play for OffGrid Watch");
+                toast("Get OffGrid Watch on F-Droid or Play");
             }
         }
     }
 
-    // ------------------------------------------------------------------ UI Refresh
+    // ------------------------------------------------------------------ Tab Selection & UI Refresh
 
     private void selectTab(int idx) {
         if (idx < 0 || idx >= TAB_COUNT) idx = TAB_ALERTS;
+        int prevTab = activeTab;
+        if (prevTab == TAB_MEMO && idx != TAB_MEMO) {
+            memoBuilder.hideKeyboard();
+        }
+        if (prevTab == TAB_SHUTTER && idx != TAB_SHUTTER) {
+            shutterBuilder.onTabUnselected();
+        }
         activeTab = idx;
         for (int i = 0; i < TAB_COUNT; i++) {
             tabPanes[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
@@ -579,12 +820,24 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             styleRounded(tabBtns[i], active ? C_CARD_HI : C_CARD, dp(12), active ? accent : C_LINE);
             tabBtns[i].setTextColor(active ? C_WHITE : C_MUTED);
         }
+        if (idx == TAB_SHUTTER) {
+            shutterBuilder.onTabSelected();
+        }
         final Button targetBtn = tabBtns[idx];
         navScroll.post(() -> {
             int centerX = targetBtn.getLeft() - (navScroll.getWidth() - targetBtn.getWidth()) / 2;
             navScroll.smoothScrollTo(Math.max(0, centerX), 0);
         });
+        focusActiveScrollView();
+        syncBackNavigationCallback();
         refreshUi();
+    }
+
+    private void focusActiveScrollView() {
+        if (activeTab >= 0 && activeTab < TAB_COUNT && tabPanes[activeTab] != null) {
+            final View pane = tabPanes[activeTab];
+            pane.post(pane::requestFocus);
+        }
     }
 
     private static int tabAccent(int idx) {
@@ -598,6 +851,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     }
 
     private void refreshUi() {
+        if (isFinishing() || isDestroyed()) return;
         int dotCol = (engine.state == IosBridgeEngine.State.CONNECTED) ? C_EMERALD
                 : (engine.state == IosBridgeEngine.State.IDLE ? C_DIM : C_CYAN);
         String name = engine.pairedName.isEmpty() ? "iPhone" : engine.pairedName;
@@ -621,7 +875,25 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         }
     }
 
+    private int computeAlertsSignature() {
+        int h = engine.state.ordinal() * 31 + engine.notifications.size();
+        if (inspectedNotif != null) h = h * 31 + (int) inspectedNotif.uid;
+        if (engine.activeIncomingCall != null) h = h * 31 + (int) engine.activeIncomingCall.uid;
+        int lim = Math.min(8, engine.notifications.size());
+        for (int i = 0; i < lim; i++) {
+            AncsProtocol.NotificationDetail d = engine.notifications.get(i);
+            h = h * 31 + (int) d.uid;
+            h = h * 31 + d.title.hashCode();
+        }
+        return h == 0 ? 1 : h;
+    }
+
     private void refreshAlertsPane() {
+        int sig = computeAlertsSignature();
+        if (sig == lastAlertsSignature && alertsContainer.getChildCount() > 0) {
+            return;
+        }
+        lastAlertsSignature = sig;
         alertsContainer.removeAllViews();
 
         if (inspectedNotif != null) {
@@ -679,7 +951,10 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
 
         if (engine.notifications.size() >= 2) {
             Button clr = makePillButton("Clear watch inbox (" + engine.notifications.size() + ")", C_CARD, C_MUTED, 10.5f);
-            clr.setOnClickListener(v -> engine.clearInboxLocally());
+            clr.setOnClickListener(v -> {
+                engine.clearInboxLocally();
+                lastAlertsSignature = 0;
+            });
             alertsContainer.addView(clr, fullWidthLp(dp(6)));
         }
 
@@ -729,7 +1004,9 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             }
             card.setOnClickListener(v -> {
                 inspectedNotif = d;
+                lastAlertsSignature = 0;
                 refreshAlertsPane();
+                syncBackNavigationCallback();
             });
             alertsContainer.addView(card, fullWidthLp(dp(6)));
         }
@@ -780,7 +1057,9 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             pos.setOnClickListener(v -> {
                 engine.performNotificationAction(d.uid, true);
                 inspectedNotif = null;
+                lastAlertsSignature = 0;
                 refreshAlertsPane();
+                syncBackNavigationCallback();
             });
             card.addView(pos, fullWidthLp(dp(5)));
         }
@@ -790,7 +1069,9 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         neg.setOnClickListener(v -> {
             engine.performNotificationAction(d.uid, false);
             inspectedNotif = null;
+            lastAlertsSignature = 0;
             refreshAlertsPane();
+            syncBackNavigationCallback();
         });
         card.addView(neg, fullWidthLp(dp(5)));
 
@@ -803,7 +1084,10 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
                 engine.saveFilterPrefs();
                 toast(nowMuted ? ("Muted " + d.appName) : ("Unmuted " + d.appName));
                 inspectedNotif = null;
+                lastAlertsSignature = 0;
+                lastKnownAppsSignature = 0;
                 refreshAlertsPane();
+                syncBackNavigationCallback();
             });
             card.addView(mute, fullWidthLp(dp(5)));
         }
@@ -811,7 +1095,9 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         Button back = makePillButton("Back to inbox", C_BG, C_MUTED, 11f);
         back.setOnClickListener(v -> {
             inspectedNotif = null;
+            lastAlertsSignature = 0;
             refreshAlertsPane();
+            syncBackNavigationCallback();
         });
         card.addView(back, fullWidthLp(0));
 
@@ -857,32 +1143,37 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         autoBtn.setText("Auto: " + (engine.autoReconnect ? "On" : "Off"));
         autoBtn.setTextColor(engine.autoReconnect ? C_EMERALD : C_MUTED);
 
-        boolean offGridInstalled = isOffGridWatchInstalled();
-        offGridBtn.setText(offGridInstalled ? "Open OffGrid Watch" : "Get OffGrid Watch on Play");
-        offGridBtn.setTextColor(offGridInstalled ? C_EMERALD : C_CYAN);
-        styleRounded(offGridBtn, C_CARD_HI, dp(16), offGridInstalled ? C_EMERALD : C_CYAN);
+        offGridBtn.setText(cachedOffGridInstalled ? "Open OffGrid Watch" : "Get OffGrid Watch");
+        offGridBtn.setTextColor(cachedOffGridInstalled ? C_EMERALD : C_CYAN);
+        styleRounded(offGridBtn, C_CARD_HI, dp(16), cachedOffGridInstalled ? C_EMERALD : C_CYAN);
 
-        muteAppsContainer.removeAllViews();
         Map<String, String> known = engine.getKnownAppsSnapshot();
-        if (known.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("Apps appear here automatically as iPhone alerts arrive.");
-            empty.setTextColor(C_DIM);
-            empty.setTextSize(10.5f);
-            empty.setPadding(dp(6), dp(2), dp(6), dp(4));
-            muteAppsContainer.addView(empty);
-        } else {
-            for (final Map.Entry<String, String> e : known.entrySet()) {
-                boolean muted = engine.filter.isMuted(e.getKey());
-                Button ab = makePillButton(
-                        e.getValue() + "  ·  " + (muted ? "Muted" : "Active"),
-                        C_CARD, muted ? C_AMBER : C_WHITE, 11f);
-                ab.setOnClickListener(v -> {
-                    engine.filter.toggleMute(e.getKey());
-                    engine.saveFilterPrefs();
-                    refreshSetupPane();
-                });
-                muteAppsContainer.addView(ab, fullWidthLp(dp(4)));
+        int appsSig = known.hashCode() * 31 + engine.filter.getMutedApps().hashCode();
+        if (appsSig == 0) appsSig = 1;
+        if (appsSig != lastKnownAppsSignature || muteAppsContainer.getChildCount() == 0) {
+            lastKnownAppsSignature = appsSig;
+            muteAppsContainer.removeAllViews();
+            if (known.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("Apps appear here automatically as iPhone alerts arrive.");
+                empty.setTextColor(C_DIM);
+                empty.setTextSize(10.5f);
+                empty.setPadding(dp(6), dp(2), dp(6), dp(4));
+                muteAppsContainer.addView(empty);
+            } else {
+                for (final Map.Entry<String, String> e : known.entrySet()) {
+                    boolean muted = engine.filter.isMuted(e.getKey());
+                    Button ab = makePillButton(
+                            e.getValue() + "  ·  " + (muted ? "Muted" : "Active"),
+                            C_CARD, muted ? C_AMBER : C_WHITE, 11f);
+                    ab.setOnClickListener(v -> {
+                        engine.filter.toggleMute(e.getKey());
+                        engine.saveFilterPrefs();
+                        lastKnownAppsSignature = 0;
+                        refreshSetupPane();
+                    });
+                    muteAppsContainer.addView(ab, fullWidthLp(dp(4)));
+                }
             }
         }
 
@@ -928,13 +1219,25 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         );
         engine.notifications.add(0, sample);
         inspectedNotif = null;
+        lastAlertsSignature = 0;
         selectTab(TAB_ALERTS);
         toast("Sample alert added");
     }
 
-    // ------------------------------------------------------------------ Permissions
+    // ------------------------------------------------------------------ Granular Permissions
 
-    private String[] requiredBluetoothPermissions() {
+    private String[] coreBlePermissions() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return new String[]{
+                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_SCAN
+            };
+        }
+        return new String[0];
+    }
+
+    private String[] bridgeRequestPermissions() {
         List<String> list = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= 31) {
             list.add(Manifest.permission.BLUETOOTH_ADVERTISE);
@@ -947,31 +1250,43 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         return list.toArray(new String[0]);
     }
 
-    private boolean hasAllBluetoothPermissions() {
-        for (String p : requiredBluetoothPermissions()) {
+    private boolean hasCoreBlePermissions() {
+        for (String p : coreBlePermissions()) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
         }
         return true;
     }
 
+    private boolean hasBluetoothConnectPermission() {
+        return Build.VERSION.SDK_INT < 31
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
     private void requestPermissionsAndStart(boolean pairMode) {
-        if (hasAllBluetoothPermissions()) {
+        if (hasCoreBlePermissions()) {
             AncsBridgeService.start(this, pairMode);
             if (pairMode) toast("Open iPhone Settings › Bluetooth");
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{ Manifest.permission.POST_NOTIFICATIONS }, REQ_BT_PERMS);
+            }
             return;
         }
         pendingStartPairAfterPerm = pairMode;
         pendingShutterAfterPerm = false;
-        requestPermissions(requiredBluetoothPermissions(), REQ_BT_PERMS);
+        requestPermissions(bridgeRequestPermissions(), REQ_BT_PERMS);
     }
 
-    private void requestBluetoothPermissionsOnly() {
-        if (hasAllBluetoothPermissions()) {
+    private void requestBluetoothConnectPermissionForShutter() {
+        if (hasBluetoothConnectPermission()) {
+            pendingShutterAfterPerm = false;
             CameraShutterEngine.get(this).start();
             shutterBuilder.refresh();
             return;
         }
-        requestPermissions(requiredBluetoothPermissions(), REQ_BT_PERMS);
+        if (Build.VERSION.SDK_INT >= 31) {
+            requestPermissions(new String[]{ Manifest.permission.BLUETOOTH_CONNECT }, REQ_BT_PERMS);
+        }
     }
 
     private void requestFitnessPermissions() {
@@ -988,49 +1303,99 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         requestPermissions(new String[]{ Manifest.permission.RECORD_AUDIO }, REQ_MIC_PERM);
     }
 
+    private void openAppSettingsHint(String permLabel) {
+        toast("Enable " + permLabel + " in App Permissions");
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_BT_PERMS) {
-            if (hasAllBluetoothPermissions()) {
-                if (pendingShutterAfterPerm) {
-                    pendingShutterAfterPerm = false;
+            boolean wasShutter = pendingShutterAfterPerm;
+            pendingShutterAfterPerm = false;
+            if (wasShutter) {
+                if (hasBluetoothConnectPermission()) {
                     CameraShutterEngine.get(this).start();
-                    shutterBuilder.refresh();
+                } else if (Build.VERSION.SDK_INT >= 31
+                        && !shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)) {
+                    openAppSettingsHint("Nearby Devices");
                 } else {
-                    AncsBridgeService.start(this, pendingStartPairAfterPerm);
+                    toast("Grant Nearby Devices for Camera Shutter");
                 }
+                shutterBuilder.refresh();
             } else {
-                toast("Grant Bluetooth & Notification permissions");
+                if (hasCoreBlePermissions()) {
+                    AncsBridgeService.start(this, pendingStartPairAfterPerm);
+                    if (pendingStartPairAfterPerm) toast("Open iPhone Settings › Bluetooth");
+                } else if (Build.VERSION.SDK_INT >= 31
+                        && !shouldShowRequestPermissionRationale(Manifest.permission.BLUETOOTH_CONNECT)) {
+                    openAppSettingsHint("Nearby Devices");
+                } else {
+                    toast("Grant Bluetooth permission to pair iPhone");
+                }
             }
+            refreshUi();
         } else if (requestCode == REQ_FITNESS_PERMS) {
+            boolean anyGranted = false;
+            for (int r : grantResults) {
+                if (r == PackageManager.PERMISSION_GRANTED) anyGranted = true;
+            }
+            if (!anyGranted && !shouldShowRequestPermissionRationale(Manifest.permission.BODY_SENSORS)) {
+                openAppSettingsHint("Sensors & Location");
+            }
             fitnessBuilder.refresh();
         } else if (requestCode == REQ_MIC_PERM) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                toast("Mic ready — tap REC");
+            } else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                openAppSettingsHint("Microphone");
+            } else {
+                toast("Grant Microphone to record voice memos");
+            }
             memoBuilder.refresh();
         }
     }
 
     // ------------------------------------------------------------------ Engine Listener
 
+    private void runOnUiThreadSafe(Runnable r) {
+        if (isFinishing() || isDestroyed()) return;
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) r.run();
+        });
+    }
+
     @Override
     public void onStateChanged() {
-        runOnUiThread(this::refreshUi);
+        runOnUiThreadSafe(this::refreshUi);
     }
 
     @Override
     public void onNotificationAlert(AncsProtocol.NotificationDetail detail, BridgeFilter.Decision decision) {
-        runOnUiThread(this::refreshUi);
-    }
-
-    @Override
-    public void onNotificationRemoved(long uid) {
-        runOnUiThread(() -> {
-            if (inspectedNotif != null && inspectedNotif.uid == uid) inspectedNotif = null;
+        runOnUiThreadSafe(() -> {
+            lastAlertsSignature = 0;
             refreshUi();
         });
     }
 
-    // ------------------------------------------------------------------ Widget Helpers
+    @Override
+    public void onNotificationRemoved(long uid) {
+        runOnUiThreadSafe(() -> {
+            if (inspectedNotif != null && inspectedNotif.uid == uid) {
+                inspectedNotif = null;
+                syncBackNavigationCallback();
+            }
+            lastAlertsSignature = 0;
+            refreshUi();
+        });
+    }
+
+    // ------------------------------------------------------------------ Widget & Rotary Helpers
 
     private ScrollView makeRoundScrollView() {
         ScrollView sv = new ScrollView(this);
@@ -1038,7 +1403,23 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         sv.setFocusable(true);
         sv.setFocusableInTouchMode(true);
+        sv.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         return sv;
+    }
+
+    private void attachRotaryScroll(View v) {
+        if (!(v instanceof ScrollView)) return;
+        final ScrollView sv = (ScrollView) v;
+        final float scrollFactor = ViewConfiguration.get(this).getScaledVerticalScrollFactor();
+        sv.setOnGenericMotionListener((view, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_SCROLL
+                    && ev.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
+                float delta = -ev.getAxisValue(MotionEvent.AXIS_SCROLL) * scrollFactor;
+                sv.scrollBy(0, Math.round(delta));
+                return true;
+            }
+            return false;
+        });
     }
 
     private TextView makeSectionHeader(String title) {

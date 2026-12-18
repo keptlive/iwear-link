@@ -1,9 +1,9 @@
 package com.iwearlink.watch;
 
 import java.nio.charset.StandardCharsets;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Pure-Java Apple Media Service (AMS v1.0) binary codec & state tracker.
@@ -83,16 +83,16 @@ public final class AmsProtocol {
 
     /** Live media playback snapshot driven by AMS Entity Update notifications. */
     public static final class MediaState {
-        public String playerName = "";
-        public int playbackState = STATE_PAUSED;
-        public float playbackRate = 0f;
-        public float elapsedSec = 0f;
-        public float volume01 = 0.5f;
-        public String artist = "";
-        public String album = "";
-        public String title = "";
-        public float durationSec = 0f;
-        public final Set<Integer> supportedCommands = new HashSet<>();
+        public volatile String playerName = "";
+        public volatile int playbackState = STATE_PAUSED;
+        public volatile float playbackRate = 0f;
+        public volatile float elapsedSec = 0f;
+        public volatile float volume01 = 0.5f;
+        public volatile String artist = "";
+        public volatile String album = "";
+        public volatile String title = "";
+        public volatile float durationSec = 0f;
+        public final Set<Integer> supportedCommands = ConcurrentHashMap.newKeySet();
 
         public boolean isPlaying() {
             return playbackState == STATE_PLAYING;
@@ -146,24 +146,59 @@ public final class AmsProtocol {
                         playerName = val;
                         break;
                     case PLAYER_ATTR_PLAYBACK_INFO: {
-                        // Format: "state,rate,elapsed" (e.g. "1,1.0,42.5")
-                        String[] parts = val.split(",");
+                        // Format: "state,rate,elapsed" (e.g. "1,1.0,42.5"); empty string clears stale playback info
+                        String trimmed = val.trim();
+                        if (trimmed.isEmpty()) {
+                            playbackState = STATE_PAUSED;
+                            playbackRate = 0f;
+                            elapsedSec = 0f;
+                            break;
+                        }
+                        String[] parts = trimmed.split(",", -1);
                         if (parts.length >= 1) {
-                            try { playbackState = Integer.parseInt(parts[0].trim()); } catch (NumberFormatException ignored) {}
+                            String p0 = parts[0].trim();
+                            if (p0.isEmpty()) {
+                                playbackState = STATE_PAUSED;
+                            } else {
+                                try { playbackState = Integer.parseInt(p0); } catch (NumberFormatException ignored) {}
+                            }
                         }
                         if (parts.length >= 2) {
-                            try { playbackRate = Float.parseFloat(parts[1].trim()); } catch (NumberFormatException ignored) {}
+                            String p1 = parts[1].trim();
+                            if (p1.isEmpty()) {
+                                playbackRate = 0f;
+                            } else {
+                                try {
+                                    float r = Float.parseFloat(p1);
+                                    if (Float.isFinite(r)) playbackRate = r;
+                                } catch (NumberFormatException ignored) {}
+                            }
                         }
                         if (parts.length >= 3) {
-                            try { elapsedSec = Float.parseFloat(parts[2].trim()); } catch (NumberFormatException ignored) {}
+                            String p2 = parts[2].trim();
+                            if (p2.isEmpty()) {
+                                elapsedSec = 0f;
+                            } else {
+                                try {
+                                    float e = Float.parseFloat(p2);
+                                    if (Float.isFinite(e)) elapsedSec = Math.max(0f, e);
+                                } catch (NumberFormatException ignored) {}
+                            }
                         }
                         break;
                     }
-                    case PLAYER_ATTR_VOLUME:
-                        try {
-                            volume01 = Math.max(0f, Math.min(1f, Float.parseFloat(val.trim())));
-                        } catch (NumberFormatException ignored) {}
+                    case PLAYER_ATTR_VOLUME: {
+                        String trimmed = val.trim();
+                        if (!trimmed.isEmpty()) {
+                            try {
+                                float v = Float.parseFloat(trimmed);
+                                if (Float.isFinite(v)) {
+                                    volume01 = Math.max(0f, Math.min(1f, v));
+                                }
+                            } catch (NumberFormatException ignored) {}
+                        }
                         break;
+                    }
                     default:
                         break;
                 }
@@ -178,9 +213,20 @@ public final class AmsProtocol {
                     case TRACK_ATTR_TITLE:
                         title = val;
                         break;
-                    case TRACK_ATTR_DURATION:
-                        try { durationSec = Math.max(0f, Float.parseFloat(val.trim())); } catch (NumberFormatException ignored) {}
+                    case TRACK_ATTR_DURATION: {
+                        String trimmed = val.trim();
+                        if (trimmed.isEmpty()) {
+                            durationSec = 0f;
+                        } else {
+                            try {
+                                float d = Float.parseFloat(trimmed);
+                                if (Float.isFinite(d)) {
+                                    durationSec = Math.max(0f, d);
+                                }
+                            } catch (NumberFormatException ignored) {}
+                        }
                         break;
+                    }
                     default:
                         break;
                 }

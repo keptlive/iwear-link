@@ -1,5 +1,6 @@
 package com.iwearlink.watch;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,11 +8,17 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.util.Log;
 
 /**
  * Persistent foreground service that keeps the BLE connection to the bonded iPhone alive while
@@ -19,6 +26,8 @@ import android.os.Vibrator;
  * and launches IncomingCallActivity for full-screen call accept/decline.
  */
 public final class AncsBridgeService extends Service implements IosBridgeEngine.Listener {
+
+    private static final String TAG = "iWearLink.Service";
 
     public static final String CH_SERVICE = "iwear_service";
     public static final String CH_ALERTS  = "iwear_alerts";
@@ -38,80 +47,168 @@ public final class AncsBridgeService extends Service implements IosBridgeEngine.
     private IosBridgeEngine engine;
     private NotificationManager nm;
     private Vibrator vibrator;
+    private volatile boolean stopping = false;
+    private volatile boolean foregroundStarted = false;
+    private volatile long activeCallUid = -1L;
+
+    /**
+     * Checks whether the required Bluetooth permission for FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+     * is currently granted (always true on API 30; requires BLUETOOTH_CONNECT on API 31+).
+     */
+    public static boolean hasConnectedDevicePermission(Context ctx) {
+        if (ctx == null) return false;
+        if (Build.VERSION.SDK_INT < 31) return true;
+        return ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+    }
 
     public static void start(Context ctx, boolean pairMode) {
+        if (ctx == null || !hasConnectedDevicePermission(ctx)) return;
         Intent i = new Intent(ctx, AncsBridgeService.class);
         i.setAction(pairMode ? ACTION_PAIR : ACTION_START);
-        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
-        else ctx.startService(i);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+            else ctx.startService(i);
+        } catch (SecurityException | IllegalStateException e) {
+            Log.w(TAG, "Unable to start foreground service: " + e.getMessage());
+        }
     }
 
     public static void stop(Context ctx) {
-        Intent i = new Intent(ctx, AncsBridgeService.class);
-        i.setAction(ACTION_STOP);
-        ctx.startService(i);
+        if (ctx == null) return;
+        cancelVibration(ctx);
+        IosBridgeEngine eng = IosBridgeEngine.peekInstance();
+        if (eng != null) eng.stopBridge();
+        try {
+            ctx.stopService(new Intent(ctx, AncsBridgeService.class));
+        } catch (Exception ignored) {}
+    }
+
+    public static void cancelWearNotification(Context ctx, long uid) {
+        if (ctx == null || uid < 0) return;
+        try {
+            NotificationManager mgr = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
+            if (mgr != null) mgr.cancel(notifIdFor(uid));
+        } catch (Exception ignored) {}
+    }
+
+    public static void cancelVibration(Context ctx) {
+        if (ctx == null) return;
+        try {
+            Vibrator v = resolveVibrator(ctx);
+            if (v != null) v.cancel();
+        } catch (Exception ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Vibrator resolveVibrator(Context ctx) {
+        if (ctx == null) return null;
+        if (Build.VERSION.SDK_INT >= 31) {
+            VibratorManager vm = (VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+            return (vm != null) ? vm.getDefaultVibrator() : null;
+        }
+        return (Vibrator) ctx.getSystemService(VIBRATOR_SERVICE);
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
+        stopping = false;
+        foregroundStarted = false;
         engine = IosBridgeEngine.get(this);
         nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        vibrator = resolveVibrator(this);
         ensureChannels();
         engine.addListener(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = (intent != null && intent.getAction() != null) ? intent.getAction() : ACTION_START;
-
-        if (ACTION_STOP.equals(action)) {
-            engine.stopBridge();
-            stopForeground(true);
+        if (intent == null && (!engine.autoReconnect || !engine.hasPairedIphone())) {
+            stopping = true;
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (ACTION_DISMISS.equals(action)) {
-            long uid = intent.getLongExtra(EXTRA_UID, -1L);
-            if (uid >= 0) {
-                engine.performNotificationAction(uid, false);
-                cancelWearNotification(uid);
+
+        String action = (intent != null && intent.getAction() != null) ? intent.getAction() : ACTION_START;
+
+        if (ACTION_STOP.equals(action)) {
+            stopping = true;
+            foregroundStarted = false;
+            activeCallUid = -1L;
+            cancelVibration(this);
+            engine.stopBridge();
+            stopForegroundCompat();
+            if (nm != null) {
+                try { nm.cancel(SERVICE_NOTIF_ID); } catch (Exception ignored) {}
             }
-            return START_STICKY;
+            stopSelf();
+            return START_NOT_STICKY;
         }
-        if (ACTION_ANSWER.equals(action)) {
-            long uid = intent.getLongExtra(EXTRA_UID, -1L);
+        if (ACTION_DISMISS.equals(action) || ACTION_ANSWER.equals(action) || ACTION_DECLINE.equals(action)) {
+            long uid = (intent != null) ? intent.getLongExtra(EXTRA_UID, -1L) : -1L;
             if (uid >= 0) {
-                engine.performNotificationAction(uid, true);
+                boolean positive = ACTION_ANSWER.equals(action);
+                if (positive || ACTION_DECLINE.equals(action)) {
+                    if (activeCallUid == uid) activeCallUid = -1L;
+                    cancelVibration(this);
+                }
+                engine.performNotificationAction(uid, positive);
                 cancelWearNotification(uid);
             }
-            return START_STICKY;
+            return foregroundStarted ? START_STICKY : START_NOT_STICKY;
         }
-        if (ACTION_DECLINE.equals(action)) {
-            long uid = intent.getLongExtra(EXTRA_UID, -1L);
-            if (uid >= 0) {
-                engine.performNotificationAction(uid, false);
-                cancelWearNotification(uid);
-            }
-            return START_STICKY;
+
+        if (!hasConnectedDevicePermission(this)) {
+            stopping = true;
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
         Notification notif = buildOngoingNotification();
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        } else {
-            startForeground(SERVICE_NOTIF_ID, notif);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(SERVICE_NOTIF_ID, notif);
+            }
+        } catch (SecurityException | IllegalStateException e) {
+            Log.w(TAG, "startForeground failed: " + e.getMessage());
+            stopping = true;
+            foregroundStarted = false;
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
+        stopping = false;
+        foregroundStarted = true;
         engine.startBridge(ACTION_PAIR.equals(action));
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        stopping = true;
+        foregroundStarted = false;
+        activeCallUid = -1L;
+        cancelVibration(this);
         if (engine != null) engine.removeListener(this);
+        stopForegroundCompat();
+        if (nm != null) {
+            try { nm.cancel(SERVICE_NOTIF_ID); } catch (Exception ignored) {}
+        }
         super.onDestroy();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -123,6 +220,15 @@ public final class AncsBridgeService extends Service implements IosBridgeEngine.
 
     @Override
     public void onStateChanged() {
+        long callUid = activeCallUid;
+        if (callUid >= 0 && (engine.activeIncomingCall == null
+                || engine.activeIncomingCall.uid != callUid
+                || engine.state != IosBridgeEngine.State.CONNECTED)) {
+            activeCallUid = -1L;
+            cancelVibration(this);
+            cancelWearNotification(callUid);
+        }
+        if (stopping || !foregroundStarted) return;
         if (nm != null) {
             try { nm.notify(SERVICE_NOTIF_ID, buildOngoingNotification()); } catch (Exception ignored) {}
         }
@@ -130,10 +236,12 @@ public final class AncsBridgeService extends Service implements IosBridgeEngine.
 
     @Override
     public void onNotificationAlert(AncsProtocol.NotificationDetail d, BridgeFilter.Decision decision) {
+        if (stopping || d == null) return;
         if (decision == BridgeFilter.Decision.MUTED_DROP || decision == BridgeFilter.Decision.SILENT_LOG_ONLY) {
             return;
         }
         if (decision == BridgeFilter.Decision.ALERT_INCOMING_CALL) {
+            activeCallUid = d.uid;
             vibrateCall();
             postIncomingCallNotification(d);
             Intent callIntent = new Intent(this, IncomingCallActivity.class);
@@ -149,6 +257,10 @@ public final class AncsBridgeService extends Service implements IosBridgeEngine.
 
     @Override
     public void onNotificationRemoved(long uid) {
+        if (uid == activeCallUid) {
+            activeCallUid = -1L;
+            cancelVibration(this);
+        }
         cancelWearNotification(uid);
     }
 
@@ -211,14 +323,15 @@ public final class AncsBridgeService extends Service implements IosBridgeEngine.
                 .setAutoCancel(true);
 
         if (d.hasNegativeAction()) {
-            Intent dismiss = new Intent(this, AncsBridgeService.class);
+            Intent dismiss = new Intent(this, AncsActionReceiver.class);
             dismiss.setAction(ACTION_DISMISS);
             dismiss.putExtra(EXTRA_UID, d.uid);
-            PendingIntent dpi = PendingIntent.getService(
+            PendingIntent dpi = PendingIntent.getBroadcast(
                     this, notifIdFor(d.uid) + 10000, dismiss,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             String label = d.negativeLabel.isEmpty() ? "Dismiss" : d.negativeLabel;
-            nb.addAction(new Notification.Action.Builder(null, label, dpi).build());
+            Icon actionIcon = Icon.createWithResource(this, R.drawable.ic_notif);
+            nb.addAction(new Notification.Action.Builder(actionIcon, label, dpi).build());
         }
 
         try { nm.notify(notifIdFor(d.uid), nb.build()); } catch (Exception ignored) {}
@@ -232,56 +345,83 @@ public final class AncsBridgeService extends Service implements IosBridgeEngine.
         PendingIntent fullPi = PendingIntent.getActivity(
                 this, notifIdFor(d.uid), full, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
-        Intent ans = new Intent(this, AncsBridgeService.class);
+        Intent ans = new Intent(this, AncsActionReceiver.class);
         ans.setAction(ACTION_ANSWER);
         ans.putExtra(EXTRA_UID, d.uid);
-        PendingIntent ansPi = PendingIntent.getService(
+        PendingIntent ansPi = PendingIntent.getBroadcast(
                 this, notifIdFor(d.uid) + 20000, ans, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
-        Intent dec = new Intent(this, AncsBridgeService.class);
+        Intent dec = new Intent(this, AncsActionReceiver.class);
         dec.setAction(ACTION_DECLINE);
         dec.putExtra(EXTRA_UID, d.uid);
-        PendingIntent decPi = PendingIntent.getService(
+        PendingIntent decPi = PendingIntent.getBroadcast(
                 this, notifIdFor(d.uid) + 30000, dec, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
-        Notification n = new Notification.Builder(this, CH_CALLS)
+        Icon actionIcon = Icon.createWithResource(this, R.drawable.ic_notif);
+        Notification.Builder nb = new Notification.Builder(this, CH_CALLS)
                 .setSmallIcon(R.drawable.ic_notif)
                 .setContentTitle("Incoming Call")
                 .setContentText(d.title.isEmpty() ? d.appName : d.title)
                 .setCategory(Notification.CATEGORY_CALL)
-                .setFullScreenIntent(fullPi, true)
+                .setContentIntent(fullPi)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "Answer", ansPi).build())
-                .addAction(new Notification.Action.Builder(null, "Decline", decPi).build())
-                .build();
-        try { nm.notify(notifIdFor(d.uid), n); } catch (Exception ignored) {}
+                .addAction(new Notification.Action.Builder(actionIcon, "Answer", ansPi).build())
+                .addAction(new Notification.Action.Builder(actionIcon, "Decline", decPi).build());
+
+        boolean allowFullScreen = (Build.VERSION.SDK_INT < 34) || nm.canUseFullScreenIntent();
+        if (allowFullScreen) {
+            nb.setFullScreenIntent(fullPi, true);
+        }
+
+        try { nm.notify(notifIdFor(d.uid), nb.build()); } catch (Exception ignored) {}
     }
 
     private void cancelWearNotification(long uid) {
-        if (nm != null) {
+        if (nm != null && uid >= 0) {
             try { nm.cancel(notifIdFor(uid)); } catch (Exception ignored) {}
         }
     }
 
-    private static int notifIdFor(long uid) {
-        return ALERT_ID_BASE + (int) (Math.abs(uid) % 8000);
+    static int notifIdFor(long uid) {
+        return ALERT_ID_BASE + (int) (Math.abs(uid % 8000L));
     }
 
+    @SuppressWarnings("deprecation")
     private void vibrateAlert() {
         if (vibrator == null || engine.vibrationMode == IosBridgeEngine.VibrationMode.OFF) return;
         try {
-            if (engine.vibrationMode == IosBridgeEngine.VibrationMode.STRONG) {
-                vibrator.vibrate(VibrationEffect.createWaveform(new long[]{0, 140, 80, 180}, -1));
+            VibrationEffect effect = (engine.vibrationMode == IosBridgeEngine.VibrationMode.STRONG)
+                    ? VibrationEffect.createWaveform(new long[]{0, 140, 80, 180}, -1)
+                    : VibrationEffect.createWaveform(new long[]{0, 65, 50, 75}, -1);
+            if (Build.VERSION.SDK_INT >= 33) {
+                vibrator.vibrate(effect,
+                        VibrationAttributes.createForUsage(VibrationAttributes.USAGE_NOTIFICATION));
             } else {
-                vibrator.vibrate(VibrationEffect.createWaveform(new long[]{0, 65, 50, 75}, -1));
+                AudioAttributes aa = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                vibrator.vibrate(effect, aa);
             }
         } catch (Exception ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
     private void vibrateCall() {
         if (vibrator == null || engine.vibrationMode == IosBridgeEngine.VibrationMode.OFF) return;
         try {
-            vibrator.vibrate(VibrationEffect.createWaveform(new long[]{0, 320, 180, 320, 180, 320}, -1));
+            VibrationEffect effect = VibrationEffect.createWaveform(
+                    new long[]{0, 320, 180, 320, 180, 320}, -1);
+            if (Build.VERSION.SDK_INT >= 33) {
+                vibrator.vibrate(effect,
+                        VibrationAttributes.createForUsage(VibrationAttributes.USAGE_RINGTONE));
+            } else {
+                AudioAttributes aa = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                vibrator.vibrate(effect, aa);
+            }
         } catch (Exception ignored) {}
     }
 }

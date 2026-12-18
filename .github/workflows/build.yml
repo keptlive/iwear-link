@@ -45,9 +45,9 @@ jobs:
           ./build-apk.sh && ./build-aab.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: iwear-link-pro-2.0.0
+          name: iwear-link-pro-2.1.0
           path: |
-            build/iwear-link-pro-2.0.0.apk
-            build/iwear-link-pro-2.0.0-release.aab
+            build/iwear-link-pro-2.1.0.apk
+            build/iwear-link-pro-2.1.0-release.aab
             store/icon-512.png
             res/drawable-nodpi/tile_preview.png

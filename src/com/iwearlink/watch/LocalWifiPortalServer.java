@@ -1,6 +1,12 @@
 package com.iwearlink.watch;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -23,16 +29,22 @@ import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Privacy-first local Wi-Fi HTTP/1.1 exporter portal for iPhone Safari.
@@ -52,6 +64,10 @@ public final class LocalWifiPortalServer {
     private static final int ACCEPT_POLL_MS = 15_000;
     private static final int CLIENT_TIMEOUT_MS = 5_000;
     private static final int MAX_HEADER_BYTES = 16_384;
+    private static final int MAX_WORKERS = 6;
+    private static final long WORKER_KEEP_ALIVE_SEC = 30L;
+    private static final String MEMOS_INDEX_FILENAME = "memos_index.json";
+    private static final String CHECKLISTS_JSON_FILENAME = "checklists.json";
 
     public interface Listener {
         void onPortalStateChanged();
@@ -160,6 +176,57 @@ public final class LocalWifiPortalServer {
         return diff == 0;
     }
 
+    /**
+     * Scores a network interface for local Wi-Fi / LAN transfer suitability.
+     *
+     * Strictly returns a negative score ({@code < 0}) for cellular, VPN, Bluetooth PAN, Wi-Fi
+     * Direct (p2p), dummy, and loopback interfaces so non-LAN addresses are never advertised to
+     * iPhone Safari. Returns {@code > 0} for valid LAN interfaces, preferring {@code wlan*}/
+     * {@code eth*} with site-local RFC1918 IPv4 addresses.
+     */
+    public static int scoreInterfaceForLan(String ifName, boolean isSiteLocal) {
+        if (ifName == null) return -100;
+        String name = ifName.trim().toLowerCase(Locale.US);
+        if (name.isEmpty()) return -100;
+
+        // Strictly reject cellular, VPN, BT-PAN, Wi-Fi Direct, dummy, and loopback interfaces
+        if (name.equals("lo") || name.startsWith("lo")
+                || name.startsWith("rmnet") || name.startsWith("v4-rmnet") || name.contains("rmnet")
+                || name.startsWith("ccmni") || name.contains("ccmni")
+                || name.startsWith("tun") || name.startsWith("tap") || name.startsWith("utun")
+                || name.startsWith("wg")
+                || name.startsWith("ppp")
+                || name.startsWith("dummy")
+                || name.startsWith("bt-pan") || name.contains("bt-pan") || name.startsWith("bnep")
+                || name.startsWith("p2p")
+                || name.startsWith("v4-") || name.startsWith("clat")
+                || name.startsWith("wwan") || name.startsWith("seth")
+                || name.startsWith("ipsec") || name.startsWith("epdg")) {
+            return -100;
+        }
+
+        if (name.startsWith("wlan") || name.startsWith("wi") || name.startsWith("swlan")) {
+            return isSiteLocal ? 130 : 100;
+        }
+        if (name.startsWith("eth") || name.startsWith("en")) {
+            return isSiteLocal ? 80 : 50;
+        }
+        return isSiteLocal ? 10 : -10;
+    }
+
+    /**
+     * Returns true if {@code safeFilename} is an internal {@code MemoStore} metadata index or
+     * temporary/partial recording file that must not be listed or served over the Safari portal.
+     */
+    public static boolean isInternalOrTempMemoFile(String safeFilename) {
+        if (safeFilename == null || safeFilename.isEmpty()) return true;
+        String low = safeFilename.toLowerCase(Locale.US);
+        if (MEMOS_INDEX_FILENAME.equals(low) || CHECKLISTS_JSON_FILENAME.equals(low)) {
+            return true;
+        }
+        return low.endsWith(".part") || low.endsWith(".tmp");
+    }
+
     // ------------------------------------------------------------------ Singleton & Lifecycle
 
     private static LocalWifiPortalServer instance;
@@ -172,18 +239,47 @@ public final class LocalWifiPortalServer {
     }
 
     private final Context appCtx;
+    private final File overrideFilesDir;
+    private final boolean loopbackTestMode;
     private final SecureRandom secureRandom = new SecureRandom();
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
 
-    private ExecutorService executor;
-    private ServerSocket serverSocket;
+    private Thread acceptThread;
+    private ThreadPoolExecutor workerPool;
+    private WifiNetworkBridge wifiBridge;
+    private volatile ServerSocket serverSocket;
     private volatile boolean running = false;
     private int boundPort = -1;
     private String sessionToken = null;
     private volatile long lastActivityMs = 0L;
+    private volatile String cachedLanIp = "127.0.0.1";
 
     private LocalWifiPortalServer(Context appCtx) {
+        this(appCtx, null, false);
+        // Warm cached LAN IP off the UI thread so first portal tap resolves quickly
+        Thread warmup = new Thread(this::refreshCachedLanIp, "iWearWifiIpWarmup");
+        warmup.setDaemon(true);
+        warmup.start();
+    }
+
+    private LocalWifiPortalServer(Context appCtx, File overrideFilesDir, boolean loopbackTestMode) {
         this.appCtx = appCtx;
+        this.overrideFilesDir = overrideFilesDir;
+        this.loopbackTestMode = loopbackTestMode;
+    }
+
+    /**
+     * Creates an isolated localhost-bound portal backed by {@code filesDir} for pure host-JVM
+     * regression testing (does not require an Android {@link Context}).
+     */
+    public static LocalWifiPortalServer createForTesting(File filesDir) {
+        return new LocalWifiPortalServer(null, filesDir, true);
+    }
+
+    private File getFilesDir() {
+        if (overrideFilesDir != null) return overrideFilesDir;
+        return appCtx != null ? appCtx.getFilesDir() : new File(".");
     }
 
     public void addListener(Listener l) {
@@ -201,6 +297,23 @@ public final class LocalWifiPortalServer {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    private synchronized ThreadPoolExecutor ensureWorkerPool() {
+        if (workerPool == null || workerPool.isShutdown()) {
+            workerPool = new ThreadPoolExecutor(
+                    0,
+                    MAX_WORKERS,
+                    WORKER_KEEP_ALIVE_SEC,
+                    TimeUnit.SECONDS,
+                    new SynchronousQueue<>(),
+                    r -> {
+                        Thread t = new Thread(r, "iWearWifiWorker");
+                        t.setDaemon(true);
+                        return t;
+                    });
+        }
+        return workerPool;
     }
 
     /**
@@ -229,19 +342,51 @@ public final class LocalWifiPortalServer {
         lastActivityMs = System.currentTimeMillis();
         running = true;
 
-        if (executor == null || executor.isShutdown()) {
-            executor = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "iWearWifiPortal");
-                t.setDaemon(true);
-                return t;
-            });
+        if (!loopbackTestMode) {
+            // Refresh LAN IP off the calling (UI) thread, briefly waiting so initial URL is populated
+            final AtomicBoolean startReturned = new AtomicBoolean(false);
+            Thread ipScan = new Thread(() -> {
+                boolean changed = refreshCachedLanIp();
+                if (changed && startReturned.get() && running) {
+                    notifyListeners();
+                }
+            }, "iWearWifiIpScan");
+            ipScan.setDaemon(true);
+            ipScan.start();
+            try {
+                ipScan.join(120L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            startReturned.set(true);
+
+            // Request Wear OS TRANSPORT_WIFI so the watch brings up & holds Wi-Fi during transfer
+            if (appCtx != null) {
+                if (wifiBridge == null) {
+                    wifiBridge = new WifiNetworkBridge();
+                }
+                wifiBridge.requestWifi(appCtx);
+            }
+        } else {
+            cachedLanIp = "127.0.0.1";
         }
+
         final ServerSocket loopSock = sock;
         final String activeToken = sessionToken;
-        executor.execute(() -> runAcceptLoop(loopSock, activeToken));
+        final ThreadPoolExecutor pool = ensureWorkerPool();
+        acceptThread = new Thread(() -> runAcceptLoop(loopSock, activeToken, pool), "iWearWifiAccept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
 
         notifyListeners();
         return getShareUrl();
+    }
+
+    /** Stops the portal only if {@code expected} is still the active server socket. */
+    private synchronized void stopPortalIfCurrent(ServerSocket expected) {
+        if (expected != null && serverSocket == expected) {
+            stopPortal();
+        }
     }
 
     public synchronized void stopPortal() {
@@ -249,13 +394,30 @@ public final class LocalWifiPortalServer {
         running = false;
         sessionToken = null;
         boundPort = -1;
-        if (serverSocket != null) {
+
+        if (wifiBridge != null) {
+            wifiBridge.release();
+        }
+
+        ServerSocket sock = serverSocket;
+        serverSocket = null;
+        if (sock != null) {
             try {
-                serverSocket.close();
+                sock.close();
             } catch (IOException ignored) {
             }
-            serverSocket = null;
         }
+
+        // Close all active client sockets cleanly so stalled connections cannot linger
+        List<Socket> toClose;
+        synchronized (activeSockets) {
+            toClose = new ArrayList<>(activeSockets);
+            activeSockets.clear();
+        }
+        for (Socket s : toClose) {
+            closeQuietly(s);
+        }
+
         if (wasRunning) {
             notifyListeners();
         }
@@ -275,7 +437,7 @@ public final class LocalWifiPortalServer {
 
     public synchronized long getRemainingIdleSeconds() {
         if (!isRunning()) return 0L;
-        long elapsed = System.currentTimeMillis() - lastActivityMs;
+        long elapsed = Math.max(0L, System.currentTimeMillis() - lastActivityMs);
         return Math.max(0L, (AUTO_STOP_IDLE_MS - elapsed) / 1000L);
     }
 
@@ -289,33 +451,41 @@ public final class LocalWifiPortalServer {
         return ip != null && !"127.0.0.1".equals(ip);
     }
 
-    /** Discovers the active IPv4 WLAN/LAN address via NetworkInterface, ignoring loopback. */
+    /** Returns the off-UI-thread cached LAN IPv4 address (never enumerates NetworkInterfaces on UI). */
     public String getLocalIpAddress() {
+        String ip = cachedLanIp;
+        return (ip != null && !ip.isEmpty()) ? ip : "127.0.0.1";
+    }
+
+    private boolean refreshCachedLanIp() {
+        String resolved = resolveLocalIpAddress();
+        String prev = cachedLanIp;
+        cachedLanIp = resolved;
+        return !resolved.equals(prev);
+    }
+
+    /** Discovers the active IPv4 WLAN/LAN address off the UI thread, rejecting cellular/VPN/BT/p2p. */
+    private static String resolveLocalIpAddress() {
         String bestIp = null;
-        int bestScore = Integer.MIN_VALUE;
+        int bestScore = 0; // Require strictly positive score (> 0)
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             if (ifaces == null) return "127.0.0.1";
             while (ifaces.hasMoreElements()) {
                 NetworkInterface nif = ifaces.nextElement();
                 if (!nif.isUp() || nif.isLoopback() || nif.isVirtual()) continue;
-                String ifName = nif.getName() != null ? nif.getName().toLowerCase(Locale.US) : "";
+                String ifName = nif.getName();
 
                 Enumeration<InetAddress> addrs = nif.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress addr = addrs.nextElement();
                     if (!(addr instanceof Inet4Address)) continue;
-                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
+                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                            || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+                        continue;
+                    }
 
-                    int score = 0;
-                    if (ifName.startsWith("wlan") || ifName.startsWith("wi")) score += 100;
-                    else if (ifName.startsWith("eth") || ifName.startsWith("en")) score += 50;
-                    else if (ifName.startsWith("rmnet") || ifName.startsWith("ccmni")
-                            || ifName.startsWith("tun") || ifName.startsWith("ppp")
-                            || ifName.startsWith("dummy")) score -= 40;
-
-                    if (addr.isSiteLocalAddress()) score += 30;
-
+                    int score = scoreInterfaceForLan(ifName, addr.isSiteLocalAddress());
                     if (score > bestScore) {
                         bestScore = score;
                         bestIp = addr.getHostAddress();
@@ -328,6 +498,16 @@ public final class LocalWifiPortalServer {
     }
 
     private ServerSocket bindServerSocket() {
+        if (loopbackTestMode) {
+            try {
+                ServerSocket s = new ServerSocket();
+                s.setReuseAddress(true);
+                s.bind(new InetSocketAddress("127.0.0.1", 0));
+                return s;
+            } catch (IOException ignored) {
+                return null;
+            }
+        }
         try {
             ServerSocket s = new ServerSocket();
             s.setReuseAddress(true);
@@ -345,21 +525,159 @@ public final class LocalWifiPortalServer {
         }
     }
 
+    // ------------------------------------------------------------------ Wear OS Wi-Fi Keep-Awake
+
+    /** Inner bridge keeps Android ConnectivityManager callback types off LocalWifiPortalServer's header. */
+    private final class WifiNetworkBridge {
+        private ConnectivityManager cm;
+        private ConnectivityManager.NetworkCallback callback;
+
+        synchronized void requestWifi(Context ctx) {
+            release();
+            if (ctx == null) return;
+            try {
+                cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return;
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .build();
+                final ConnectivityManager mgr = cm;
+                callback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        LinkProperties lp = null;
+                        try {
+                            lp = mgr.getLinkProperties(network);
+                        } catch (SecurityException ignored) {
+                        } catch (RuntimeException ignored) {
+                        }
+                        updateIpFromLinkProperties(lp);
+                        notifyListeners();
+                    }
+
+                    @Override
+                    public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                        boolean changed = updateIpFromLinkProperties(linkProperties);
+                        if (changed) {
+                            notifyListeners();
+                        }
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        refreshCachedLanIp();
+                        notifyListeners();
+                    }
+                };
+                cm.requestNetwork(req, callback);
+            } catch (SecurityException ignored) {
+                callback = null;
+            } catch (RuntimeException ignored) {
+                callback = null;
+            }
+        }
+
+        synchronized void release() {
+            if (cm != null && callback != null) {
+                try {
+                    cm.unregisterNetworkCallback(callback);
+                } catch (SecurityException ignored) {
+                } catch (RuntimeException ignored) {
+                }
+            }
+            callback = null;
+            cm = null;
+        }
+
+        private boolean updateIpFromLinkProperties(LinkProperties lp) {
+            String ip = extractIpv4FromLinkProperties(lp);
+            if (ip == null) {
+                ip = resolveLocalIpAddress();
+            }
+            String prev = cachedLanIp;
+            cachedLanIp = ip;
+            return !ip.equals(prev);
+        }
+
+        private String extractIpv4FromLinkProperties(LinkProperties lp) {
+            if (lp == null) return null;
+            String ifName = lp.getInterfaceName();
+            String bestIp = null;
+            int bestScore = 0;
+            try {
+                List<LinkAddress> addrs = lp.getLinkAddresses();
+                if (addrs == null) return null;
+                for (LinkAddress la : addrs) {
+                    if (la == null) continue;
+                    InetAddress addr = la.getAddress();
+                    if (!(addr instanceof Inet4Address)) continue;
+                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                            || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+                        continue;
+                    }
+                    int score = (ifName != null && !ifName.isEmpty())
+                            ? scoreInterfaceForLan(ifName, addr.isSiteLocalAddress())
+                            : (addr.isSiteLocalAddress() ? 130 : 100);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestIp = addr.getHostAddress();
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+            return bestIp;
+        }
+    }
+
     // ------------------------------------------------------------------ HTTP/1.1 Server Loop
 
-    private void runAcceptLoop(ServerSocket sock, String activeToken) {
-        while (running && !sock.isClosed()) {
+    private void runAcceptLoop(ServerSocket sock, String activeToken, ThreadPoolExecutor pool) {
+        while (running && !sock.isClosed() && serverSocket == sock) {
             if (System.currentTimeMillis() - lastActivityMs >= AUTO_STOP_IDLE_MS) {
-                stopPortal();
+                stopPortalIfCurrent(sock);
                 return;
             }
             try {
                 Socket client = sock.accept();
-                handleClient(client, activeToken);
+                if (!running || serverSocket != sock) {
+                    closeQuietly(client);
+                    return;
+                }
+                activeSockets.add(client);
+                try {
+                    pool.execute(() -> handleClient(client, activeToken));
+                } catch (RejectedExecutionException overflow) {
+                    activeSockets.remove(client);
+                    rejectBusyClient(client);
+                }
             } catch (SocketTimeoutException timeout) {
                 // Loop back to check inactivity auto-stop threshold
             } catch (IOException closedOrErr) {
-                if (!running || sock.isClosed()) break;
+                if (!running || sock.isClosed() || serverSocket != sock) break;
+            }
+        }
+    }
+
+    private static void rejectBusyClient(Socket client) {
+        try (Socket s = client) {
+            s.setSoTimeout(500);
+            OutputStream out = s.getOutputStream();
+            String resp = "HTTP/1.1 503 Service Unavailable\r\n"
+                    + "Content-Type: text/plain; charset=utf-8\r\n"
+                    + "Content-Length: 23\r\n"
+                    + "Connection: close\r\n\r\n"
+                    + "503 Service Unavailable";
+            out.write(resp.getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
             }
         }
     }
@@ -436,7 +754,54 @@ public final class LocalWifiPortalServer {
 
             sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found", isHead);
         } catch (IOException ignored) {
+        } finally {
+            activeSockets.remove(client);
+            closeQuietly(client);
         }
+    }
+
+    private List<FitnessTrackerEngine.WorkoutRecord> loadWorkoutsForPortal() {
+        if (appCtx != null) {
+            return FitnessTrackerEngine.get(appCtx).listWorkouts();
+        }
+        File workoutsDir = new File(getFilesDir(), "workouts");
+        File[] files = workoutsDir.listFiles();
+        if (files == null) return Collections.emptyList();
+        List<FitnessTrackerEngine.WorkoutRecord> list = new ArrayList<>();
+        for (File f : files) {
+            if (!f.isFile() || !f.getName().endsWith(".json")) continue;
+            try {
+                byte[] raw = Files.readAllBytes(f.toPath());
+                FitnessTrackerEngine.WorkoutRecord rec =
+                        FitnessTrackerEngine.workoutFromJson(new String(raw, StandardCharsets.UTF_8));
+                if (rec != null) list.add(rec);
+            } catch (IOException ignored) {
+            }
+        }
+        list.sort(Comparator.comparingLong((FitnessTrackerEngine.WorkoutRecord w) -> w.startMs).reversed());
+        return list;
+    }
+
+    private FitnessTrackerEngine.WorkoutRecord findWorkoutForPortal(String safeId) {
+        if (appCtx != null) {
+            return FitnessTrackerEngine.get(appCtx).findWorkoutById(safeId);
+        }
+        File workoutsDir = new File(getFilesDir(), "workouts");
+        File jf = new File(workoutsDir, safeId + ".json");
+        if (!isContainedFile(workoutsDir, jf)) return null;
+        try {
+            byte[] raw = Files.readAllBytes(jf.toPath());
+            return FitnessTrackerEngine.workoutFromJson(new String(raw, StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private File getWorkoutsDirForPortal() {
+        if (appCtx != null) {
+            return FitnessTrackerEngine.get(appCtx).getWorkoutsDir();
+        }
+        return new File(getFilesDir(), "workouts");
     }
 
     private void handleWorkoutRoute(OutputStream out, String tail, boolean isHead) throws IOException {
@@ -453,13 +818,13 @@ public final class LocalWifiPortalServer {
             return;
         }
 
-        FitnessTrackerEngine engine = FitnessTrackerEngine.get(appCtx);
-        FitnessTrackerEngine.WorkoutRecord rec = engine.findWorkoutById(safeId);
+        FitnessTrackerEngine.WorkoutRecord rec = findWorkoutForPortal(safeId);
         if (rec == null) {
             // Fallback: serve persisted .gpx file directly if present
             if (isGpx) {
-                File gpxFile = new File(engine.getWorkoutsDir(), safeId + ".gpx");
-                if (isContainedFile(engine.getWorkoutsDir(), gpxFile)) {
+                File workoutsDir = getWorkoutsDirForPortal();
+                File gpxFile = new File(workoutsDir, safeId + ".gpx");
+                if (isContainedFile(workoutsDir, gpxFile)) {
                     byte[] raw = Files.readAllBytes(gpxFile.toPath());
                     sendBytes(out, 200, "OK", "application/gpx+xml; charset=utf-8",
                             "attachment; filename=\"" + safeId + ".gpx\"", raw, isHead);
@@ -484,14 +849,14 @@ public final class LocalWifiPortalServer {
     private void handleMemoRoute(OutputStream out, String rawName, String rangeHeader,
                                  boolean forceDownload, boolean isHead) throws IOException {
         String safeName = sanitizeFilename(rawName);
-        if (safeName == null) {
+        if (safeName == null || isInternalOrTempMemoFile(safeName)) {
             sendText(out, 403, "Forbidden", "text/plain; charset=utf-8", "Invalid filename", isHead);
             return;
         }
 
-        File memosDir = new File(appCtx.getFilesDir(), "memos");
+        File memosDir = new File(getFilesDir(), "memos");
         File target = new File(memosDir, safeName);
-        if (!isContainedFile(memosDir, target)) {
+        if (!isContainedFile(memosDir, target) || target.length() <= 0L) {
             sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "Memo not found", isHead);
             return;
         }
@@ -529,8 +894,8 @@ public final class LocalWifiPortalServer {
     // ------------------------------------------------------------------ Safari HTML5 Portal
 
     private String buildSafariPortalHtml(String token) {
-        List<FitnessTrackerEngine.WorkoutRecord> workouts = FitnessTrackerEngine.get(appCtx).listWorkouts();
-        File memosDir = new File(appCtx.getFilesDir(), "memos");
+        List<FitnessTrackerEngine.WorkoutRecord> workouts = loadWorkoutsForPortal();
+        File memosDir = new File(getFilesDir(), "memos");
 
         List<File> audioFiles = new ArrayList<>();
         List<File> docFiles = new ArrayList<>();
@@ -539,9 +904,9 @@ public final class LocalWifiPortalServer {
             if (listed != null) {
                 Arrays.sort(listed, Comparator.comparingLong(File::lastModified).reversed());
                 for (File f : listed) {
-                    if (!f.isFile()) continue;
+                    if (!f.isFile() || f.length() <= 0L) continue;
                     String safe = sanitizeFilename(f.getName());
-                    if (safe == null) continue;
+                    if (safe == null || isInternalOrTempMemoFile(safe)) continue;
                     String low = safe.toLowerCase(Locale.US);
                     if (low.endsWith(".m4a") || low.endsWith(".aac") || low.endsWith(".wav")) {
                         audioFiles.add(f);
@@ -604,7 +969,7 @@ public final class LocalWifiPortalServer {
             sb.append("<div class=\"empty\">No saved workouts on watch yet. Start a workout or tap Add Demo on your watch.</div>\n");
         } else {
             for (FitnessTrackerEngine.WorkoutRecord w : workouts) {
-                String safeId = escapeHtml(w.id);
+                String encId = percentEncodePathSegment(w.id);
                 String km = String.format(Locale.US, "%.2f km", w.distanceM / 1000.0);
                 String dur = FitnessTrackerEngine.formatDuration(w.durationMs());
                 String pace = FitnessTrackerEngine.formatPacePerKm(w.distanceM, w.durationMs());
@@ -622,9 +987,9 @@ public final class LocalWifiPortalServer {
                 sb.append("<span>Steps <b>").append(w.steps).append("</b></span>");
                 sb.append("</div>");
                 sb.append("<div class=\"btns\">");
-                sb.append("<a class=\"btn\" href=\"/workout/").append(safeId)
+                sb.append("<a class=\"btn\" href=\"/workout/").append(encId)
                         .append(".gpx?t=").append(token).append("\">Download GPX</a>");
-                sb.append("<a class=\"btn sec\" href=\"/workout/").append(safeId)
+                sb.append("<a class=\"btn sec\" href=\"/workout/").append(encId)
                         .append(".csv?t=").append(token).append("\">Download CSV</a>");
                 sb.append("</div></div>\n");
             }
@@ -644,6 +1009,10 @@ public final class LocalWifiPortalServer {
                 String enc = percentEncodePathSegment(name);
                 long kb = Math.max(1L, (f.length() + 1023L) / 1024L);
                 String when = humanDate.format(new Date(f.lastModified()));
+                int dotIdx = name.lastIndexOf('.');
+                String ext = (dotIdx >= 0 && dotIdx + 1 < name.length())
+                        ? name.substring(dotIdx + 1).toLowerCase(Locale.US)
+                        : "audio";
 
                 sb.append("<div class=\"card\">");
                 sb.append("<div class=\"row\"><b>").append(escapeHtml(name))
@@ -652,7 +1021,8 @@ public final class LocalWifiPortalServer {
                 sb.append("<audio controls preload=\"metadata\" src=\"/memo/").append(enc)
                         .append("?t=").append(token).append("\"></audio>");
                 sb.append("<div class=\"btns\"><a class=\"btn em\" href=\"/memo/").append(enc)
-                        .append("?t=").append(token).append("&amp;dl=1\">Download .m4a</a></div>");
+                        .append("?t=").append(token).append("&amp;dl=1\">Download .")
+                        .append(escapeHtml(ext)).append("</a></div>");
                 sb.append("</div>\n");
             }
             for (File f : docFiles) {
@@ -745,37 +1115,41 @@ public final class LocalWifiPortalServer {
         long end = fileLen > 0 ? fileLen - 1L : 0L;
         boolean partial = false;
 
-        if (fileLen > 0 && rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-            String spec = rangeHeader.substring("bytes=".length()).trim();
-            int comma = spec.indexOf(',');
-            if (comma >= 0) spec = spec.substring(0, comma).trim();
-            int dash = spec.indexOf('-');
-            if (dash >= 0) {
-                try {
-                    String sPart = spec.substring(0, dash).trim();
-                    String ePart = spec.substring(dash + 1).trim();
-                    if (!sPart.isEmpty()) {
-                        start = Long.parseLong(sPart);
-                        end = ePart.isEmpty() ? fileLen - 1L : Math.min(fileLen - 1L, Long.parseLong(ePart));
-                        partial = true;
-                    } else if (!ePart.isEmpty()) {
-                        long suffix = Long.parseLong(ePart);
-                        start = Math.max(0L, fileLen - suffix);
-                        end = fileLen - 1L;
-                        partial = true;
+        if (fileLen > 0 && rangeHeader != null) {
+            String trimmedRange = rangeHeader.trim();
+            if (trimmedRange.length() >= 6
+                    && trimmedRange.regionMatches(true, 0, "bytes=", 0, 6)) {
+                String spec = trimmedRange.substring(6).trim();
+                int comma = spec.indexOf(',');
+                if (comma >= 0) spec = spec.substring(0, comma).trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    try {
+                        String sPart = spec.substring(0, dash).trim();
+                        String ePart = spec.substring(dash + 1).trim();
+                        if (!sPart.isEmpty()) {
+                            start = Long.parseLong(sPart);
+                            end = ePart.isEmpty() ? fileLen - 1L : Math.min(fileLen - 1L, Long.parseLong(ePart));
+                            partial = true;
+                        } else if (!ePart.isEmpty()) {
+                            long suffix = Long.parseLong(ePart);
+                            start = Math.max(0L, fileLen - suffix);
+                            end = fileLen - 1L;
+                            partial = true;
+                        }
+                    } catch (NumberFormatException ignored) {
+                        partial = false;
                     }
-                } catch (NumberFormatException ignored) {
-                    partial = false;
                 }
-            }
-            if (partial && (start < 0 || start >= fileLen || end < start)) {
-                String hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n"
-                        + "Content-Range: bytes */" + fileLen + "\r\n"
-                        + "Content-Length: 0\r\n"
-                        + "Connection: close\r\n\r\n";
-                out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
-                out.flush();
-                return;
+                if (partial && (start < 0 || start >= fileLen || end < start)) {
+                    String hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                            + "Content-Range: bytes */" + fileLen + "\r\n"
+                            + "Content-Length: 0\r\n"
+                            + "Connection: close\r\n\r\n";
+                    out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                    return;
+                }
             }
         }
 
@@ -822,9 +1196,12 @@ public final class LocalWifiPortalServer {
     }
 
     private static boolean hasQueryFlag(String target, String key, String value) {
-        int q = target.indexOf('?');
+        String clean = target;
+        int hash = clean.indexOf('#');
+        if (hash >= 0) clean = clean.substring(0, hash);
+        int q = clean.indexOf('?');
         if (q < 0) return false;
-        String query = target.substring(q + 1);
+        String query = clean.substring(q + 1);
         for (String pair : query.split("&")) {
             if ((key + "=" + value).equals(pair)) return true;
         }

@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattServerCallback;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothStatusCodes;
 import android.bluetooth.le.AdvertiseCallback;
 import android.bluetooth.le.AdvertiseData;
 import android.bluetooth.le.AdvertiseSettings;
@@ -34,11 +35,11 @@ import androidx.wear.watchface.complications.datasource.ComplicationDataSourceUp
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,7 +56,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *     holding an encrypted characteristic that triggers iOS pairing & "Share System Notifications").
  *  2. Opens a reverse BluetoothGatt Client over the same LE ACL link to the bonded iPhone.
  *  3. Serializes all GATT reads/writes/CCCD subscriptions through a single callback-driven queue
- *     with watchdog recovery so Android BLE never drops overlapping operations.
+ *     on the main looper with token-guarded watchdog recovery so Android BLE never drops overlapping ops.
  */
 @SuppressLint("MissingPermission")
 public final class IosBridgeEngine {
@@ -76,6 +77,8 @@ public final class IosBridgeEngine {
             2_000L, 4_000L, 8_000L, 15_000L, 30_000L
     };
     private static final long RPA_AUTH_RETRY_DELAY_MS = 1_200L;
+    private static final long BONDING_WATCHDOG_MS     = 30_000L;
+    private static final long MTU_FALLBACK_TIMEOUT_MS = 1_500L;
     private static final int MAX_DISCOVERY_RETRIES = 2;
     private static final int MAX_AUTH_RETRIES = 3;
 
@@ -145,8 +148,10 @@ public final class IosBridgeEngine {
     }
 
     /**
-     * Reads live Wear OS state from the active engine when available, falling back to the
-     * persisted SharedPreferences snapshot when invoked from a cold Tile/Complication process.
+     * Reads live Wear OS state from the active engine when available. When invoked from a cold
+     * Tile/Complication process (singleton not active), ALWAYS reports disconnected/IDLE so
+     * watch faces never show stale "Connected" status after reboot or process kill, while still
+     * preserving the paired iPhone name from SharedPreferences.
      */
     public static WearSnapshot readWearSnapshot(Context ctx) {
         IosBridgeEngine live = instance;
@@ -163,18 +168,42 @@ public final class IosBridgeEngine {
         if (ctx == null) {
             return new WearSnapshot(false, State.IDLE.name(), "", -1, 0, 0L);
         }
-        SharedPreferences sp = ctx.getApplicationContext()
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean connected = sp.getBoolean(KEY_SNAP_CONNECTED, false);
-        String stateName = sp.getString(KEY_SNAP_STATE, State.IDLE.name());
-        String name = sp.getString(KEY_SNAP_IPHONE_NAME, sp.getString("paired_name", ""));
-        int battery = sp.getInt(KEY_SNAP_BATTERY_PCT, -1);
-        int unread = sp.getInt(KEY_SNAP_UNREAD_COUNT, 0);
-        long updatedMs = sp.getLong(KEY_SNAP_UPDATED_MS, 0L);
-        return new WearSnapshot(connected, stateName, name, battery, unread, updatedMs);
+        SharedPreferences sp = null;
+        try {
+            Context app = ctx.getApplicationContext();
+            if (app == null) app = ctx;
+            sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        } catch (Throwable ignored) {}
+        return readColdWearSnapshot(sp);
+    }
+
+    /**
+     * Cold-process Wear OS snapshot builder used when {@link #instance} is null (after reboot or
+     * process kill). Always returns disconnected/IDLE/-1 battery/0 unread while preserving the
+     * paired iPhone name from SharedPreferences.
+     */
+    public static WearSnapshot readColdWearSnapshot(SharedPreferences sp) {
+        String name = "";
+        long updatedMs = 0L;
+        if (sp != null) {
+            try {
+                name = sp.getString(KEY_SNAP_IPHONE_NAME, sp.getString("paired_name", ""));
+                updatedMs = sp.getLong(KEY_SNAP_UPDATED_MS, 0L);
+            } catch (Throwable ignored) {}
+        }
+        return new WearSnapshot(false, State.IDLE.name(), name, -1, 0, updatedMs);
     }
 
     // ------------------------------------------------------------------ Pure-Java Hardening & Formatting Helpers
+
+    /**
+     * Returns true if {@code deviceName} fits inside a 31-byte legacy BLE scan response packet
+     * (2-byte AD header [length + 0x09 Complete Local Name] + up to 29 UTF-8 bytes).
+     */
+    public static boolean canFitDeviceNameInScanResponse(String deviceName) {
+        return deviceName != null && !deviceName.isEmpty()
+                && deviceName.getBytes(StandardCharsets.UTF_8).length <= 29;
+    }
 
     /**
      * Deterministic capped exponential reconnect backoff:
@@ -310,6 +339,7 @@ public final class IosBridgeEngine {
     private final SharedPreferences prefs;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final Object snapshotLock = new Object();
 
     // Protocol helpers
     public final BridgeFilter filter = new BridgeFilter();
@@ -340,29 +370,39 @@ public final class IosBridgeEngine {
     private final Map<String, String> appNames = Collections.synchronizedMap(new LinkedHashMap<>());
     private final Set<String> pendingAppAttrQueries = Collections.synchronizedSet(new HashSet<>());
 
-    // Pending ANCS events & serialized Control Point request queue
+    // Pending ANCS events & serialized Control Point request queue (mainHandler-confined)
     private final Map<Long, AncsProtocol.NotificationEvent> pendingEventsByUid = new HashMap<>();
     private final ArrayDeque<AncsRequest> ancsReqQueue = new ArrayDeque<>();
     private AncsRequest inFlightAncsReq = null;
+    private AncsRequest activeCtrlPtWriteReq = null;
     private Runnable ancsTimeoutTask = null;
 
-    // Serialized Android BluetoothGatt operation queue
+    // Serialized Android BluetoothGatt operation queue (mainHandler-confined)
     private final ArrayDeque<Runnable> gattOpQueue = new ArrayDeque<>();
     private boolean gattOpInFlight = false;
+    private int gattOpToken = 0;
     private Runnable gattOpWatchdog = null;
+    private int[] activeAmsAttrRead = null;
 
     // Android BLE handles
     private BluetoothManager btMgr;
     private BluetoothAdapter btAdapter;
     private BluetoothLeAdvertiser advertiser;
-    private BluetoothGattServer gattServer;
-    private BluetoothGatt gattClient;
-    private BluetoothDevice connectedDevice;
+    private volatile BluetoothGattServer gattServer;
+    private volatile BluetoothGatt gattClient;
+    private volatile BluetoothDevice connectedDevice;
+    private volatile boolean bridgeActive = false;
+    private volatile boolean pairingMode = false;
     private boolean advertising = false;
+    private boolean advertiseHighPower = false;
+    private boolean advertiseRetriedWithoutScanResp = false;
     private boolean bondReceiverRegistered = false;
     private boolean pendingResubscribeAfterBond = false;
+    private boolean mtuPendingDiscovery = false;
     private Runnable reconnectTask = null;
     private Runnable delayedDiscoveryTask = null;
+    private Runnable bondingWatchdogTask = null;
+    private Runnable mtuFallbackTask = null;
     private int serviceDiscoveryRetries = 0;
     private int authRetryCount = 0;
 
@@ -375,13 +415,13 @@ public final class IosBridgeEngine {
     private int lastSnapUnread = -1;
 
     // Discovered characteristics on iPhone
-    private BluetoothGattCharacteristic ancsNotifSrc;
-    private BluetoothGattCharacteristic ancsCtrlPt;
-    private BluetoothGattCharacteristic ancsDataSrc;
-    private BluetoothGattCharacteristic amsRemoteCmd;
-    private BluetoothGattCharacteristic amsEntityUpdate;
-    private BluetoothGattCharacteristic amsEntityAttr;
-    private BluetoothGattCharacteristic batteryLevelChar;
+    private volatile BluetoothGattCharacteristic ancsNotifSrc;
+    private volatile BluetoothGattCharacteristic ancsCtrlPt;
+    private volatile BluetoothGattCharacteristic ancsDataSrc;
+    private volatile BluetoothGattCharacteristic amsRemoteCmd;
+    private volatile BluetoothGattCharacteristic amsEntityUpdate;
+    private volatile BluetoothGattCharacteristic amsEntityAttr;
+    private volatile BluetoothGattCharacteristic batteryLevelChar;
 
     private static final class AncsRequest {
         final boolean isAppAttr;
@@ -415,6 +455,14 @@ public final class IosBridgeEngine {
         this.btMgr = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
         this.btAdapter = (btMgr != null) ? btMgr.getAdapter() : null;
         loadPrefs();
+    }
+
+    private void runOnMain(Runnable r) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            mainHandler.post(r);
+        }
     }
 
     private void loadPrefs() {
@@ -494,41 +542,46 @@ public final class IosBridgeEngine {
      * native Wear OS Tile & Watch Face Complication surfaces whenever connection state,
      * iPhone name, battery %, or unread count changes.
      */
-    private synchronized void persistWearSnapshotIfChanged() {
-        boolean connected = (state == State.CONNECTED);
-        String stateName = (state != null) ? state.name() : State.IDLE.name();
-        String name = (pairedName != null) ? pairedName : "";
-        int battery = iphoneBatteryPct;
-        int unread = notifications.size();
+    private void persistWearSnapshotIfChanged() {
+        boolean shouldUpdateSurfaces = false;
+        synchronized (snapshotLock) {
+            boolean connected = (state == State.CONNECTED);
+            String stateName = (state != null) ? state.name() : State.IDLE.name();
+            String name = (pairedName != null) ? pairedName : "";
+            int battery = iphoneBatteryPct;
+            int unread = notifications.size();
 
-        boolean changed = !snapshotInitialized
-                || connected != lastSnapConnected
-                || !stateName.equals(lastSnapState)
-                || !name.equals(lastSnapName)
-                || battery != lastSnapBattery
-                || unread != lastSnapUnread;
+            boolean changed = !snapshotInitialized
+                    || connected != lastSnapConnected
+                    || !stateName.equals(lastSnapState)
+                    || !name.equals(lastSnapName)
+                    || battery != lastSnapBattery
+                    || unread != lastSnapUnread;
 
-        if (!changed) return;
+            if (!changed) return;
 
-        snapshotInitialized = true;
-        lastSnapConnected = connected;
-        lastSnapState = stateName;
-        lastSnapName = name;
-        lastSnapBattery = battery;
-        lastSnapUnread = unread;
+            snapshotInitialized = true;
+            lastSnapConnected = connected;
+            lastSnapState = stateName;
+            lastSnapName = name;
+            lastSnapBattery = battery;
+            lastSnapUnread = unread;
 
-        try {
-            prefs.edit()
-                    .putBoolean(KEY_SNAP_CONNECTED, connected)
-                    .putString(KEY_SNAP_STATE, stateName)
-                    .putString(KEY_SNAP_IPHONE_NAME, name)
-                    .putInt(KEY_SNAP_BATTERY_PCT, battery)
-                    .putInt(KEY_SNAP_UNREAD_COUNT, unread)
-                    .putLong(KEY_SNAP_UPDATED_MS, System.currentTimeMillis())
-                    .apply();
-        } catch (Throwable ignored) {}
-
-        requestWearSurfacesUpdate();
+            try {
+                prefs.edit()
+                        .putBoolean(KEY_SNAP_CONNECTED, connected)
+                        .putString(KEY_SNAP_STATE, stateName)
+                        .putString(KEY_SNAP_IPHONE_NAME, name)
+                        .putInt(KEY_SNAP_BATTERY_PCT, battery)
+                        .putInt(KEY_SNAP_UNREAD_COUNT, unread)
+                        .putLong(KEY_SNAP_UPDATED_MS, System.currentTimeMillis())
+                        .apply();
+            } catch (Throwable ignored) {}
+            shouldUpdateSurfaces = true;
+        }
+        if (shouldUpdateSurfaces) {
+            requestWearSurfacesUpdate();
+        }
     }
 
     /**
@@ -567,39 +620,70 @@ public final class IosBridgeEngine {
     // ------------------------------------------------------------------ Lifecycle
 
     /** Starts BLE GATT server + ANCS solicitation advertising (and auto-reconnects bonded iPhone). */
-    public synchronized void startBridge(boolean pairMode) {
-        if (btAdapter == null || !btAdapter.isEnabled()) {
+    public void startBridge(boolean pairMode) {
+        runOnMain(() -> startBridgeInternal(pairMode));
+    }
+
+    private void startBridgeInternal(boolean pairMode) {
+        bridgeActive = true;
+        if (pairMode) {
+            pairingMode = true;
+        } else if (hasPairedIphone()) {
+            pairingMode = false;
+        }
+
+        registerBondReceiver();
+
+        if (btMgr != null && btAdapter == null) {
+            btAdapter = btMgr.getAdapter();
+        }
+        boolean btOn = false;
+        try {
+            btOn = (btAdapter != null && btAdapter.isEnabled());
+        } catch (SecurityException ignored) {}
+
+        if (!btOn) {
             state = State.IDLE;
             statusDetail = "Turn on Bluetooth on watch";
             notifyState();
             return;
         }
-        registerBondReceiver();
+
         ensureGattServer();
         startAdvertising(pairMode);
         cancelReconnect();
         reconnectAttempt = 0;
 
         if (!pairMode && !pairedAddress.isEmpty() && state != State.CONNECTED) {
-            try {
-                BluetoothDevice dev = resolveTargetIphoneDevice();
-                if (dev != null && dev.getBondState() == BluetoothDevice.BOND_BONDED) {
-                    statusDetail = "Reconnecting to " + (pairedName.isEmpty() ? "iPhone" : pairedName) + "…";
-                    connectGattClient(dev, true);
+            BluetoothDevice dev = resolveTargetIphoneDevice();
+            if (dev != null && safeBondState(dev) == BluetoothDevice.BOND_BONDED) {
+                statusDetail = "Reconnecting to " + (pairedName.isEmpty() ? "iPhone" : pairedName) + "…";
+                if (!connectGattClient(dev, true, true)) {
+                    scheduleReconnect();
                 }
-            } catch (Exception ignored) {}
+            }
         }
         notifyState();
     }
 
-    public synchronized void stopBridge() {
+    public void stopBridge() {
+        runOnMain(this::stopBridgeInternal);
+    }
+
+    private void stopBridgeInternal() {
+        bridgeActive = false;
+        pairingMode = false;
         cancelReconnect();
         cancelDelayedDiscovery();
+        cancelBondingWatchdog();
+        cancelMtuFallback();
         reconnectAttempt = 0;
         serviceDiscoveryRetries = 0;
         authRetryCount = 0;
+        pendingResubscribeAfterBond = false;
         stopAdvertising();
-        closeGattClient();
+        connectedDevice = null;
+        closeGattClient(true);
         closeGattServer();
         unregisterBondReceiver();
         state = State.IDLE;
@@ -607,32 +691,77 @@ public final class IosBridgeEngine {
         amsReady = false;
         iphoneBatteryPct = -1;
         activeIncomingCall = null;
+        pendingAppAttrQueries.clear();
         media.reset();
         statusDetail = "Bridge paused";
         notifyState();
     }
 
-    public synchronized void forgetPairedIphone() {
+    public void forgetPairedIphone() {
+        runOnMain(this::forgetPairedIphoneInternal);
+    }
+
+    private void forgetPairedIphoneInternal() {
         cancelReconnect();
         cancelDelayedDiscovery();
+        cancelBondingWatchdog();
+        cancelMtuFallback();
         reconnectAttempt = 0;
         serviceDiscoveryRetries = 0;
         authRetryCount = 0;
+        pendingResubscribeAfterBond = false;
         pairedAddress = "";
         pairedName = "";
         prefs.edit().remove("paired_addr").remove("paired_name").apply();
-        closeGattClient();
+        connectedDevice = null;
+        closeGattClient(true);
         ancsReady = false;
         amsReady = false;
         iphoneBatteryPct = -1;
         activeIncomingCall = null;
+        pendingAppAttrQueries.clear();
         media.reset();
         notifications.clear();
-        startBridge(true);
+        startBridgeInternal(true);
     }
 
     public boolean hasPairedIphone() {
         return pairedAddress != null && !pairedAddress.isEmpty();
+    }
+
+    private boolean matchesPairedDevice(BluetoothDevice device) {
+        if (device == null) return false;
+        String addr = safeDeviceAddress(device);
+        if (!pairedAddress.isEmpty() && !addr.isEmpty() && pairedAddress.equalsIgnoreCase(addr)) {
+            return true;
+        }
+        String name = safeDeviceName(device);
+        return !pairedName.isEmpty() && !name.isEmpty() && pairedName.equalsIgnoreCase(name);
+    }
+
+    private void persistPairedDevice(BluetoothDevice device) {
+        if (device == null) return;
+        String addr = safeDeviceAddress(device);
+        if (addr.isEmpty()) return;
+        String name = safeDeviceName(device);
+        boolean changed = false;
+        if (!addr.equalsIgnoreCase(pairedAddress)) {
+            if (!pairedAddress.isEmpty()) {
+                logDiagnostic("Updated paired iPhone address (" + pairedAddress + " -> " + addr + ")");
+            }
+            pairedAddress = addr;
+            changed = true;
+        }
+        if (!name.isEmpty() && !name.equals(pairedName)) {
+            pairedName = name;
+            changed = true;
+        }
+        if (changed) {
+            prefs.edit()
+                    .putString("paired_addr", pairedAddress)
+                    .putString("paired_name", pairedName)
+                    .apply();
+        }
     }
 
     // ------------------------------------------------------------------ BLE Peripheral (Advertiser + GATT Server)
@@ -640,8 +769,8 @@ public final class IosBridgeEngine {
     private void ensureGattServer() {
         if (gattServer != null || btMgr == null) return;
         try {
-            gattServer = btMgr.openGattServer(appCtx, gattServerCb);
-            if (gattServer == null) return;
+            BluetoothGattServer srv = btMgr.openGattServer(appCtx, gattServerCb);
+            if (srv == null) return;
             BluetoothGattService svc = new BluetoothGattService(
                     AncsProtocol.WATCH_BRIDGE_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY);
             // Encrypted read permission causes iOS to initiate BLE bonding + "Share System Notifications"
@@ -654,22 +783,41 @@ public final class IosBridgeEngine {
                     BluetoothGattDescriptor.PERMISSION_READ | BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED);
             ch.addDescriptor(cccd);
             svc.addCharacteristic(ch);
-            gattServer.addService(svc);
+            srv.addService(svc);
+            gattServer = srv;
+        } catch (SecurityException e) {
+            statusDetail = "Bluetooth permission required";
+            logDiagnostic("GATT server permission denied: " + e.getMessage());
         } catch (Exception e) {
             statusDetail = "GATT server error: " + e.getMessage();
         }
     }
 
     private void closeGattServer() {
-        if (gattServer != null) {
-            try { gattServer.close(); } catch (Exception ignored) {}
-            gattServer = null;
+        BluetoothGattServer srv = gattServer;
+        gattServer = null;
+        if (srv != null) {
+            try { srv.close(); } catch (SecurityException ignored) {} catch (Exception ignored) {}
         }
     }
 
     private void startAdvertising(boolean highPower) {
+        advertiseHighPower = highPower;
+        advertiseRetriedWithoutScanResp = false;
+        startAdvertisingInternal(highPower, true);
+    }
+
+    private void startAdvertisingInternal(boolean highPower, boolean allowScanResp) {
         if (btAdapter == null) return;
-        advertiser = btAdapter.getBluetoothLeAdvertiser();
+        try {
+            advertiser = btAdapter.getBluetoothLeAdvertiser();
+        } catch (SecurityException e) {
+            statusDetail = "Bluetooth advertise permission required";
+            notifyState();
+            return;
+        } catch (Exception e) {
+            advertiser = null;
+        }
         if (advertiser == null) {
             statusDetail = "BLE advertising unsupported on this watch";
             notifyState();
@@ -694,15 +842,31 @@ public final class IosBridgeEngine {
         } else {
             advBuilder.addServiceUuid(new ParcelUuid(AncsProtocol.WATCH_BRIDGE_SERVICE_UUID));
         }
+        AdvertiseData advData = advBuilder.build();
 
-        // Scan response: device name so iPhone Bluetooth Settings displays a clear recognizable watch name
-        AdvertiseData scanResp = new AdvertiseData.Builder()
-                .setIncludeDeviceName(true)
-                .addServiceUuid(new ParcelUuid(AncsProtocol.WATCH_BRIDGE_SERVICE_UUID))
-                .build();
+        // Scan response: device name ONLY (no 128-bit UUID) so names <= 29 UTF-8 bytes stay under 31-byte legacy limit
+        AdvertiseData scanResp = null;
+        if (allowScanResp) {
+            String btName = null;
+            try {
+                btName = btAdapter.getName();
+            } catch (SecurityException ignored) {} catch (Exception ignored) {}
+            if (canFitDeviceNameInScanResponse(btName)) {
+                scanResp = new AdvertiseData.Builder()
+                        .setIncludeDeviceName(true)
+                        .build();
+            }
+        }
 
         try {
-            advertiser.startAdvertising(settings, advBuilder.build(), scanResp, advertiseCb);
+            if (scanResp != null) {
+                advertiser.startAdvertising(settings, advData, scanResp, advertiseCb);
+            } else {
+                advertiser.startAdvertising(settings, advData, advertiseCb);
+            }
+        } catch (SecurityException e) {
+            statusDetail = "Bluetooth advertise permission required";
+            notifyState();
         } catch (Exception e) {
             statusDetail = "Advertise failed: " + e.getMessage();
             notifyState();
@@ -710,8 +874,9 @@ public final class IosBridgeEngine {
     }
 
     private void stopAdvertising() {
-        if (advertiser != null && advertising) {
-            try { advertiser.stopAdvertising(advertiseCb); } catch (Exception ignored) {}
+        BluetoothLeAdvertiser adv = advertiser;
+        if (adv != null) {
+            try { adv.stopAdvertising(advertiseCb); } catch (SecurityException ignored) {} catch (Exception ignored) {}
         }
         advertising = false;
     }
@@ -719,21 +884,37 @@ public final class IosBridgeEngine {
     private final AdvertiseCallback advertiseCb = new AdvertiseCallback() {
         @Override
         public void onStartSuccess(AdvertiseSettings settingsInEffect) {
-            advertising = true;
-            if (state != State.CONNECTED && state != State.DISCOVERING && state != State.BONDING) {
-                state = State.ADVERTISING;
-                statusDetail = pairedAddress.isEmpty()
-                        ? "Open iPhone Bluetooth & tap watch"
-                        : "Waiting for " + (pairedName.isEmpty() ? "iPhone" : pairedName);
-            }
-            notifyState();
+            mainHandler.post(() -> {
+                if (!bridgeActive) {
+                    stopAdvertising();
+                    return;
+                }
+                advertising = true;
+                if (state != State.CONNECTED && state != State.DISCOVERING && state != State.BONDING) {
+                    state = State.ADVERTISING;
+                    statusDetail = pairedAddress.isEmpty()
+                            ? "Open iPhone Bluetooth & tap watch"
+                            : "Waiting for " + (pairedName.isEmpty() ? "iPhone" : pairedName);
+                }
+                notifyState();
+            });
         }
 
         @Override
         public void onStartFailure(int errorCode) {
-            advertising = false;
-            statusDetail = "BLE advertise error " + errorCode;
-            notifyState();
+            mainHandler.post(() -> {
+                advertising = false;
+                if (bridgeActive
+                        && errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE
+                        && !advertiseRetriedWithoutScanResp) {
+                    advertiseRetriedWithoutScanResp = true;
+                    logDiagnostic("BLE advertise DATA_TOO_LARGE; retrying without scan response");
+                    startAdvertisingInternal(advertiseHighPower, false);
+                    return;
+                }
+                statusDetail = "BLE advertise error " + errorCode;
+                notifyState();
+            });
         }
     };
 
@@ -742,33 +923,63 @@ public final class IosBridgeEngine {
         public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
             if (device == null) return;
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                mainHandler.post(() -> handleIphoneConnected(device));
+                mainHandler.post(() -> {
+                    if (!bridgeActive) return;
+                    if (!pairingMode && hasPairedIphone() && !matchesPairedDevice(device)) {
+                        logDiagnostic("Ignored unrelated BLE device connect: " + safeDeviceAddress(device));
+                        return;
+                    }
+                    handleIphoneConnected(device);
+                });
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                boolean matchesCurrent = connectedDevice != null
-                        && (device.getAddress().equals(connectedDevice.getAddress())
-                        || (!pairedName.isEmpty() && pairedName.equalsIgnoreCase(safeDeviceName(device))));
-                if (matchesCurrent) {
-                    mainHandler.post(() -> handleIphoneDisconnected(status));
-                }
+                mainHandler.post(() -> {
+                    BluetoothDevice cur = connectedDevice;
+                    String devAddr = safeDeviceAddress(device);
+                    String devName = safeDeviceName(device);
+                    boolean matchesCurrent = cur != null
+                            && ((!devAddr.isEmpty() && devAddr.equalsIgnoreCase(safeDeviceAddress(cur)))
+                            || (!pairedName.isEmpty() && !devName.isEmpty() && pairedName.equalsIgnoreCase(devName)));
+                    if (matchesCurrent) {
+                        handleIphoneDisconnected(status);
+                    }
+                });
             }
         }
 
         @Override
         public void onCharacteristicReadRequest(BluetoothDevice device, int requestId, int offset,
                                                 BluetoothGattCharacteristic ch) {
-            if (gattServer == null) return;
+            BluetoothGattServer srv = gattServer;
+            if (srv == null) return;
             byte[] payload = "iWearLink-2.0".getBytes(StandardCharsets.UTF_8);
-            byte[] slice = (offset >= payload.length) ? new byte[0]
+            byte[] slice = (offset < 0 || offset >= payload.length) ? new byte[0]
                     : java.util.Arrays.copyOfRange(payload, offset, payload.length);
-            gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice);
+            try {
+                srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice);
+            } catch (SecurityException ignored) {} catch (Exception ignored) {}
+        }
+
+        @Override
+        public void onDescriptorReadRequest(BluetoothDevice device, int requestId, int offset,
+                                            BluetoothGattDescriptor descriptor) {
+            BluetoothGattServer srv = gattServer;
+            if (srv == null) return;
+            byte[] val = (offset <= 0) ? new byte[]{0, 0}
+                    : (offset == 1 ? new byte[]{0} : new byte[0]);
+            try {
+                srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, val);
+            } catch (SecurityException ignored) {} catch (Exception ignored) {}
         }
 
         @Override
         public void onDescriptorWriteRequest(BluetoothDevice device, int requestId,
                                              BluetoothGattDescriptor descriptor, boolean preparedWrite,
                                              boolean responseNeeded, int offset, byte[] value) {
-            if (gattServer != null && responseNeeded) {
-                gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+            BluetoothGattServer srv = gattServer;
+            if (srv != null && responseNeeded) {
+                try {
+                    srv.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+                } catch (SecurityException ignored) {} catch (Exception ignored) {}
             }
         }
     };
@@ -776,48 +987,61 @@ public final class IosBridgeEngine {
     // ------------------------------------------------------------------ Reverse GATT Client (ANCS + AMS + Battery)
 
     private void handleIphoneConnected(BluetoothDevice device) {
+        if (device == null) return;
+        String newAddr = safeDeviceAddress(device);
+        BluetoothDevice cur = connectedDevice;
+
+        // Avoid self-disconnect loop when our own reverse GATT client is already active on this link
+        if (gattClient != null && cur != null
+                && !newAddr.isEmpty() && newAddr.equalsIgnoreCase(safeDeviceAddress(cur))
+                && (state == State.CONNECTING
+                    || state == State.BONDING
+                    || state == State.DISCOVERING
+                    || state == State.CONNECTED)) {
+            return;
+        }
+
+        boolean hadActiveLink = (cur != null);
         cancelReconnect();
         connectedDevice = device;
+
         String name = safeDeviceName(device);
-        String newAddr = device.getAddress();
-        boolean rpaRotated = !pairedAddress.isEmpty() && !pairedAddress.equalsIgnoreCase(newAddr);
-        if (rpaRotated) {
-            logDiagnostic("iPhone RPA rotated (" + pairedAddress + " -> " + newAddr + "); rebinding GATT client");
+        if (!pairedAddress.isEmpty() && !newAddr.isEmpty() && !pairedAddress.equalsIgnoreCase(newAddr)) {
+            logDiagnostic("iPhone BLE address changed (" + pairedAddress + " -> " + newAddr + "); opening reverse GATT client");
         }
-        pairedAddress = newAddr;
-        if (!name.isEmpty()) pairedName = name;
-        prefs.edit()
-                .putString("paired_addr", pairedAddress)
-                .putString("paired_name", pairedName)
-                .apply();
 
         serviceDiscoveryRetries = 0;
         authRetryCount = 0;
         state = State.CONNECTING;
-        statusDetail = "Linked to " + (pairedName.isEmpty() ? "iPhone" : pairedName) + "…";
+        String display = !name.isEmpty() ? name : (pairedName.isEmpty() ? "iPhone" : pairedName);
+        statusDetail = "Linked to " + display + "…";
         notifyState();
 
-        // Reuse the active LE link immediately as a GATT Client to access Apple ANCS & AMS
-        connectGattClient(device, false);
-    }
-
-    private void handleIphoneDisconnected() {
-        handleIphoneDisconnected(BluetoothGatt.GATT_SUCCESS);
+        // Reuse the active LE link immediately as a GATT Client to access Apple ANCS & AMS.
+        // If prior gattClient was an unconnected autoConnect handle, close without sending disconnect().
+        connectGattClient(device, false, hadActiveLink);
     }
 
     private void handleIphoneDisconnected(int gattStatus) {
+        // Guard against duplicate execution from both gattServerCb and gattClientCb on the same ACL drop
+        if (connectedDevice == null && gattClient == null
+                && (state == State.IDLE || state == State.ADVERTISING)) {
+            return;
+        }
         lastDisconnectStatus = gattStatus;
-        if (isCacheErrorStatus(gattStatus) && gattClient != null) {
-            recordGattCacheRefresh(gattClient, "disconnect status=" + gattStatus);
+        BluetoothGatt existing = gattClient;
+        if (isCacheErrorStatus(gattStatus) && existing != null) {
+            recordGattCacheRefresh(existing, "disconnect status=" + gattStatus);
         }
         connectedDevice = null;
-        closeGattClient();
+        closeGattClient(true);
         ancsReady = false;
         amsReady = false;
         iphoneBatteryPct = -1;
         activeIncomingCall = null;
+        pendingAppAttrQueries.clear();
         media.reset();
-        if (autoReconnect) {
+        if (bridgeActive && autoReconnect) {
             state = State.ADVERTISING;
             statusDetail = "Disconnected — waiting for " + (pairedName.isEmpty() ? "iPhone" : pairedName);
             startAdvertising(false);
@@ -835,7 +1059,7 @@ public final class IosBridgeEngine {
         try {
             if (!pairedAddress.isEmpty()) {
                 BluetoothDevice direct = btAdapter.getRemoteDevice(pairedAddress);
-                if (direct != null && direct.getBondState() == BluetoothDevice.BOND_BONDED) {
+                if (direct != null && safeBondState(direct) == BluetoothDevice.BOND_BONDED) {
                     return direct;
                 }
             }
@@ -844,14 +1068,15 @@ public final class IosBridgeEngine {
             if (bonded != null) {
                 for (BluetoothDevice d : bonded) {
                     if (d == null) continue;
-                    if (!pairedAddress.isEmpty() && pairedAddress.equalsIgnoreCase(d.getAddress())) {
+                    String dAddr = safeDeviceAddress(d);
+                    if (!pairedAddress.isEmpty() && pairedAddress.equalsIgnoreCase(dAddr)) {
                         return d;
                     }
                     String dName = safeDeviceName(d);
-                    if (!pairedName.isEmpty() && pairedName.equalsIgnoreCase(dName)) {
-                        if (!d.getAddress().equalsIgnoreCase(pairedAddress)) {
-                            logDiagnostic("Resolved bonded iPhone after RPA rotation: " + d.getAddress());
-                            pairedAddress = d.getAddress();
+                    if (!pairedName.isEmpty() && !dName.isEmpty() && pairedName.equalsIgnoreCase(dName)) {
+                        if (!dAddr.isEmpty() && !dAddr.equalsIgnoreCase(pairedAddress)) {
+                            logDiagnostic("Resolved bonded iPhone after RPA rotation: " + dAddr);
+                            pairedAddress = dAddr;
                             prefs.edit().putString("paired_addr", pairedAddress).apply();
                         }
                         return d;
@@ -861,15 +1086,17 @@ public final class IosBridgeEngine {
             if (!pairedAddress.isEmpty()) {
                 return btAdapter.getRemoteDevice(pairedAddress);
             }
-        } catch (Exception ignored) {}
+        } catch (SecurityException ignored) {} catch (Exception ignored) {}
         return null;
     }
 
     private void scheduleReconnect() {
         cancelReconnect();
-        if (!autoReconnect || !hasPairedIphone()) return;
-        if (btAdapter == null || !btAdapter.isEnabled()) return;
+        if (!bridgeActive || !autoReconnect || !hasPairedIphone()) return;
         if (state == State.CONNECTED) return;
+        boolean btOn = false;
+        try { btOn = (btAdapter != null && btAdapter.isEnabled()); } catch (SecurityException ignored) {}
+        if (!btOn) return;
 
         int attempt = reconnectAttempt;
         long delayMs = computeReconnectDelayWithJitterMs(attempt, Math.random());
@@ -878,15 +1105,18 @@ public final class IosBridgeEngine {
         logDiagnostic("Reconnect attempt #" + (attempt + 1) + " scheduled in " + delayMs + "ms");
         reconnectTask = () -> {
             reconnectTask = null;
-            if (!autoReconnect || state == State.CONNECTED || btAdapter == null || !btAdapter.isEnabled()) {
-                return;
-            }
+            if (!bridgeActive || !autoReconnect || state == State.CONNECTED) return;
+            boolean enabled = false;
+            try { enabled = (btAdapter != null && btAdapter.isEnabled()); } catch (SecurityException ignored) {}
+            if (!enabled) return;
             if (gattClient != null) return;
             BluetoothDevice dev = resolveTargetIphoneDevice();
             if (dev != null) {
                 statusDetail = "Reconnecting to " + (pairedName.isEmpty() ? "iPhone" : pairedName) + "…";
                 notifyState();
-                connectGattClient(dev, true);
+                if (!connectGattClient(dev, true, true)) {
+                    scheduleReconnect();
+                }
             } else {
                 scheduleReconnect();
             }
@@ -903,12 +1133,11 @@ public final class IosBridgeEngine {
 
     private void scheduleDelayedServiceDiscovery(BluetoothGatt gatt, long delayMs) {
         cancelDelayedDiscovery();
+        final BluetoothGatt target = gatt;
         delayedDiscoveryTask = () -> {
             delayedDiscoveryTask = null;
-            if (gattClient == gatt && gatt != null) {
-                try {
-                    gatt.discoverServices();
-                } catch (Exception ignored) {}
+            if (gattClient == target && target != null) {
+                safeDiscoverServices(target);
             }
         };
         mainHandler.postDelayed(delayedDiscoveryTask, delayMs);
@@ -921,10 +1150,97 @@ public final class IosBridgeEngine {
         }
     }
 
+    private void scheduleBondingWatchdog(BluetoothGatt gatt) {
+        cancelBondingWatchdog();
+        final BluetoothGatt target = gatt;
+        bondingWatchdogTask = () -> {
+            bondingWatchdogTask = null;
+            if (gattClient != target || state != State.BONDING) return;
+            BluetoothDevice dev = safeGattDevice(target);
+            if (safeBondState(dev) == BluetoothDevice.BOND_BONDED) {
+                pendingResubscribeAfterBond = false;
+                persistPairedDevice(dev);
+                state = State.DISCOVERING;
+                statusDetail = "Paired! Syncing iOS services…";
+                notifyState();
+                startMtuThenDiscover(target);
+                return;
+            }
+            logDiagnostic("iOS pairing prompt timed out after 30s; restarting discovery/link");
+            pendingResubscribeAfterBond = false;
+            handleIphoneDisconnected(BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION);
+        };
+        mainHandler.postDelayed(bondingWatchdogTask, BONDING_WATCHDOG_MS);
+    }
+
+    private void cancelBondingWatchdog() {
+        if (bondingWatchdogTask != null) {
+            mainHandler.removeCallbacks(bondingWatchdogTask);
+            bondingWatchdogTask = null;
+        }
+    }
+
+    private void startMtuThenDiscover(BluetoothGatt gatt) {
+        if (gatt == null || gatt != gattClient) return;
+        cancelDelayedDiscovery();
+        cancelMtuFallback();
+        mtuPendingDiscovery = true;
+        boolean requested = false;
+        try {
+            requested = gatt.requestMtu(247);
+        } catch (SecurityException ignored) {} catch (Exception ignored) {}
+        if (!requested) {
+            mtuPendingDiscovery = false;
+            safeDiscoverServices(gatt);
+            return;
+        }
+        final BluetoothGatt target = gatt;
+        mtuFallbackTask = () -> {
+            mtuFallbackTask = null;
+            if (gattClient != target || !mtuPendingDiscovery) return;
+            mtuPendingDiscovery = false;
+            logDiagnostic("MTU negotiation timed out (1500ms); starting service discovery");
+            safeDiscoverServices(target);
+        };
+        mainHandler.postDelayed(mtuFallbackTask, MTU_FALLBACK_TIMEOUT_MS);
+    }
+
+    private void cancelMtuFallback() {
+        if (mtuFallbackTask != null) {
+            mainHandler.removeCallbacks(mtuFallbackTask);
+            mtuFallbackTask = null;
+        }
+    }
+
+    private void safeDiscoverServices(BluetoothGatt gatt) {
+        if (gatt == null || gatt != gattClient) return;
+        try {
+            if (!gatt.discoverServices()) {
+                logDiagnostic("discoverServices() returned false");
+            }
+        } catch (SecurityException e) {
+            logDiagnostic("discoverServices permission denied: " + e.getMessage());
+        } catch (Exception ignored) {}
+    }
+
     private void handleAuthOrEncryptionError(BluetoothGatt gatt, int status, String opName) {
         clearGattQueue();
-        BluetoothDevice dev = gatt.getDevice();
-        int bond = (dev != null) ? dev.getBondState() : BluetoothDevice.BOND_NONE;
+        BluetoothDevice dev = safeGattDevice(gatt);
+        int bond = safeBondState(dev);
+
+        // First-time iOS pairing survival: never count retries or tear down the link while user is tapping Pair!
+        if (bond == BluetoothDevice.BOND_BONDING) {
+            cancelDelayedDiscovery();
+            logDiagnostic("GATT auth/enc status=" + status + " on " + opName
+                    + " while BOND_BONDING; waiting for iOS Pair confirmation");
+            pendingResubscribeAfterBond = true;
+            state = State.BONDING;
+            statusDetail = "Tap Pair & Allow Notifications on iPhone";
+            notifyState();
+            scheduleBondingWatchdog(gatt);
+            return;
+        }
+
         logDiagnostic("GATT auth/enc status=" + status + " on " + opName
                 + " (bond=" + bond + ", retry=" + (authRetryCount + 1)
                 + "); retrying discovery in " + RPA_AUTH_RETRY_DELAY_MS + "ms");
@@ -949,84 +1265,130 @@ public final class IosBridgeEngine {
             pendingResubscribeAfterBond = true;
             state = State.BONDING;
             statusDetail = "Tap Pair & Allow Notifications on iPhone";
-            if (dev != null && bond == BluetoothDevice.BOND_NONE) {
-                try { dev.createBond(); } catch (Exception ignored) {}
+            boolean bondingStarted = false;
+            if (dev != null) {
+                try { bondingStarted = dev.createBond(); } catch (SecurityException ignored) {} catch (Exception ignored) {}
             }
             notifyState();
-            // Retry discovery after 1200ms in case iOS encrypted the link under a rotated RPA
-            scheduleDelayedServiceDiscovery(gatt, RPA_AUTH_RETRY_DELAY_MS);
+            scheduleBondingWatchdog(gatt);
+            if (!bondingStarted) {
+                // Retry discovery after 1200ms in case iOS encrypted the link under a rotated RPA
+                scheduleDelayedServiceDiscovery(gatt, RPA_AUTH_RETRY_DELAY_MS);
+            }
         }
     }
 
-    private void connectGattClient(BluetoothDevice device, boolean autoConnect) {
-        closeGattClient();
-        gattClient = device.connectGatt(appCtx, autoConnect, gattClientCb, BluetoothDevice.TRANSPORT_LE);
+    private boolean connectGattClient(BluetoothDevice device, boolean autoConnect, boolean disconnectOld) {
+        closeGattClient(disconnectOld);
+        if (device == null) return false;
+        BluetoothGatt client = null;
+        try {
+            client = device.connectGatt(appCtx, autoConnect, gattClientCb, BluetoothDevice.TRANSPORT_LE);
+        } catch (SecurityException e) {
+            logDiagnostic("connectGatt permission denied: " + e.getMessage());
+        } catch (Exception e) {
+            logDiagnostic("connectGatt failed: " + e.getMessage());
+        }
+        gattClient = client;
+        if (!autoConnect && client != null) {
+            connectedDevice = device;
+        }
+        return client != null;
     }
 
-    private void closeGattClient() {
+    private void closeGattClient(boolean sendDisconnect) {
         cancelDelayedDiscovery();
+        cancelBondingWatchdog();
+        cancelMtuFallback();
+        mtuPendingDiscovery = false;
         clearGattQueue();
         clearAncsQueue();
         ancsNotifSrc = ancsCtrlPt = ancsDataSrc = null;
         amsRemoteCmd = amsEntityUpdate = amsEntityAttr = null;
         batteryLevelChar = null;
-        if (gattClient != null) {
-            try { gattClient.disconnect(); } catch (Exception ignored) {}
-            try { gattClient.close(); } catch (Exception ignored) {}
-            gattClient = null;
+        BluetoothGatt old = gattClient;
+        gattClient = null;
+        if (old != null) {
+            if (sendDisconnect) {
+                try { old.disconnect(); } catch (SecurityException ignored) {} catch (Exception ignored) {}
+            }
+            try { old.close(); } catch (SecurityException ignored) {} catch (Exception ignored) {}
         }
     }
 
     private final BluetoothGattCallback gattClientCb = new BluetoothGattCallback() {
         @Override
         public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
-            if (gatt != gattClient) return;
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                BluetoothDevice dev = gatt.getDevice();
+                BluetoothDevice dev = safeGattDevice(gatt);
                 mainHandler.post(() -> {
+                    if (gatt != gattClient) return;
                     cancelReconnect();
                     connectedDevice = dev;
-                    if (dev != null) {
-                        String addr = dev.getAddress();
-                        if (!pairedAddress.isEmpty() && !pairedAddress.equalsIgnoreCase(addr)) {
-                            logDiagnostic("Bonded iPhone connected on rotated RPA " + addr);
-                            pairedAddress = addr;
-                            prefs.edit().putString("paired_addr", pairedAddress).apply();
-                        }
-                    }
-                    int bond = (dev != null) ? dev.getBondState() : BluetoothDevice.BOND_NONE;
+                    int bond = safeBondState(dev);
                     if (bond == BluetoothDevice.BOND_BONDED) {
+                        cancelBondingWatchdog();
                         state = State.DISCOVERING;
                         statusDetail = "Discovering iOS services…";
                         notifyState();
-                        if (!gatt.requestMtu(247)) gatt.discoverServices();
+                        startMtuThenDiscover(gatt);
+                    } else if (bond == BluetoothDevice.BOND_BONDING) {
+                        state = State.BONDING;
+                        statusDetail = "Accept Pair & Notifications on iPhone";
+                        pendingResubscribeAfterBond = true;
+                        notifyState();
+                        scheduleBondingWatchdog(gatt);
                     } else {
                         state = State.BONDING;
                         statusDetail = "Accept Pair & Notifications on iPhone";
-                        notifyState();
                         pendingResubscribeAfterBond = true;
-                        if (dev != null && bond == BluetoothDevice.BOND_NONE) {
-                            dev.createBond();
+                        notifyState();
+                        if (dev != null) {
+                            try { dev.createBond(); } catch (SecurityException ignored) {} catch (Exception ignored) {}
                         }
-                        // Also discover services after 1200ms so writing ANCS CCCD nudges bonding if needed
+                        scheduleBondingWatchdog(gatt);
+                        // Also discover services after 1200ms so ANCS CCCD nudges bonding if needed
                         scheduleDelayedServiceDiscovery(gatt, RPA_AUTH_RETRY_DELAY_MS);
                     }
                 });
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                mainHandler.post(() -> handleIphoneDisconnected(status));
+                mainHandler.post(() -> {
+                    if (gatt != gattClient) return;
+                    handleIphoneDisconnected(status);
+                });
             }
         }
 
         @Override
         public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
-            if (gatt != gattClient) return;
-            mainHandler.post(gatt::discoverServices);
+            mainHandler.post(() -> {
+                if (gatt != gattClient) return;
+                if (!mtuPendingDiscovery) {
+                    // Ignore unsolicited mid-session MTU updates so active GATT/ANCS queues stay intact
+                    return;
+                }
+                mtuPendingDiscovery = false;
+                cancelMtuFallback();
+                safeDiscoverServices(gatt);
+            });
+        }
+
+        @Override
+        public void onServiceChanged(BluetoothGatt gatt) {
+            mainHandler.post(() -> {
+                if (gatt != gattClient) return;
+                logDiagnostic("iOS GATT services changed; rediscovering ANCS/AMS");
+                cancelMtuFallback();
+                mtuPendingDiscovery = false;
+                serviceDiscoveryRetries = 0;
+                scheduleDelayedServiceDiscovery(gatt, 400L);
+            });
         }
 
         @Override
         public void onServicesDiscovered(BluetoothGatt gatt, int status) {
-            if (gatt != gattClient) return;
             mainHandler.post(() -> {
+                if (gatt != gattClient) return;
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     wireDiscoveredServices(gatt);
                     return;
@@ -1050,20 +1412,23 @@ public final class IosBridgeEngine {
 
         @Override
         public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
-            if (gatt != gattClient) return;
+            UUID chUuid = (descriptor != null && descriptor.getCharacteristic() != null)
+                    ? descriptor.getCharacteristic().getUuid() : null;
             mainHandler.post(() -> {
+                if (gatt != gattClient) return;
                 if (isAuthOrEncryptionError(status)) {
                     handleAuthOrEncryptionError(gatt, status, "onDescriptorWrite");
                     return;
                 }
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    UUID chUuid = descriptor.getCharacteristic().getUuid();
+                if (status == BluetoothGatt.GATT_SUCCESS && chUuid != null) {
                     if (AncsProtocol.NOTIFICATION_SOURCE_UUID.equals(chUuid)) {
                         ancsReady = true;
                         reconnectAttempt = 0;
                         serviceDiscoveryRetries = 0;
                         authRetryCount = 0;
+                        pairingMode = false;
                         cancelReconnect();
+                        cancelBondingWatchdog();
                         state = State.CONNECTED;
                         statusDetail = "Connected to " + (pairedName.isEmpty() ? "iPhone" : pairedName);
                         stopAdvertising(); // save watch battery once bonded & live
@@ -1071,6 +1436,11 @@ public final class IosBridgeEngine {
                     } else if (AmsProtocol.ENTITY_UPDATE_UUID.equals(chUuid)) {
                         amsReady = true;
                         reconnectAttempt = 0;
+                        if (ancsNotifSrc == null && !ancsReady) {
+                            state = State.CONNECTED;
+                            statusDetail = "Enable Share System Notifications on iPhone";
+                            stopAdvertising();
+                        }
                         notifyState();
                     }
                 }
@@ -1080,27 +1450,45 @@ public final class IosBridgeEngine {
 
         @Override
         public void onCharacteristicWrite(BluetoothGatt gatt, BluetoothGattCharacteristic ch, int status) {
-            if (gatt != gattClient) return;
+            UUID chUuid = (ch != null) ? ch.getUuid() : null;
             mainHandler.post(() -> {
+                if (gatt != gattClient) return;
                 if (isAuthOrEncryptionError(status)) {
+                    activeCtrlPtWriteReq = null;
                     handleAuthOrEncryptionError(gatt, status, "onCharacteristicWrite");
                     return;
+                }
+                AncsRequest finishedCtrlReq = null;
+                if (AncsProtocol.CONTROL_POINT_UUID.equals(chUuid)) {
+                    finishedCtrlReq = activeCtrlPtWriteReq;
+                    activeCtrlPtWriteReq = null;
+                }
+                if (status != BluetoothGatt.GATT_SUCCESS
+                        && finishedCtrlReq != null
+                        && finishedCtrlReq == inFlightAncsReq) {
+                    logDiagnostic("ANCS Control Point write error status=" + status + "; aborting request");
+                    abortInFlightAncsRequest(finishedCtrlReq);
                 }
                 completeGattOp();
             });
         }
 
         @Override
-        public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic ch, int status) {
-            if (gatt != gattClient) return;
-            byte[] val = ch.getValue();
+        public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic ch,
+                                         byte[] value, int status) {
+            byte[] copy = (value != null) ? value.clone() : null;
+            UUID uuid = (ch != null) ? ch.getUuid() : null;
             mainHandler.post(() -> {
+                if (gatt != gattClient) return;
                 if (isAuthOrEncryptionError(status)) {
+                    activeAmsAttrRead = null;
                     handleAuthOrEncryptionError(gatt, status, "onCharacteristicRead");
                     return;
                 }
-                if (status == BluetoothGatt.GATT_SUCCESS && val != null) {
-                    handleCharacteristicReadData(ch.getUuid(), val);
+                if (status == BluetoothGatt.GATT_SUCCESS && copy != null && uuid != null) {
+                    handleCharacteristicReadData(uuid, copy);
+                } else if (AmsProtocol.ENTITY_ATTRIBUTE_UUID.equals(uuid)) {
+                    activeAmsAttrRead = null;
                 }
                 completeGattOp();
             });
@@ -1108,13 +1496,51 @@ public final class IosBridgeEngine {
 
         @Override
         @SuppressWarnings("deprecation")
+        public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic ch, int status) {
+            if (Build.VERSION.SDK_INT >= 33) return;
+            byte[] val = (ch != null) ? ch.getValue() : null;
+            byte[] copy = (val != null) ? val.clone() : null;
+            UUID uuid = (ch != null) ? ch.getUuid() : null;
+            mainHandler.post(() -> {
+                if (gatt != gattClient) return;
+                if (isAuthOrEncryptionError(status)) {
+                    activeAmsAttrRead = null;
+                    handleAuthOrEncryptionError(gatt, status, "onCharacteristicRead");
+                    return;
+                }
+                if (status == BluetoothGatt.GATT_SUCCESS && copy != null && uuid != null) {
+                    handleCharacteristicReadData(uuid, copy);
+                } else if (AmsProtocol.ENTITY_ATTRIBUTE_UUID.equals(uuid)) {
+                    activeAmsAttrRead = null;
+                }
+                completeGattOp();
+            });
+        }
+
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch, byte[] value) {
+            if (value == null || value.length == 0 || ch == null) return;
+            byte[] copy = value.clone();
+            UUID uuid = ch.getUuid();
+            mainHandler.post(() -> {
+                if (gatt != gattClient) return;
+                handleNotificationPacket(uuid, copy);
+            });
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
         public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
-            if (gatt != gattClient) return;
+            if (Build.VERSION.SDK_INT >= 33) return;
+            if (ch == null) return;
             byte[] val = ch.getValue();
             if (val == null || val.length == 0) return;
             byte[] copy = val.clone();
             UUID uuid = ch.getUuid();
-            mainHandler.post(() -> handleNotificationPacket(uuid, copy));
+            mainHandler.post(() -> {
+                if (gatt != gattClient) return;
+                handleNotificationPacket(uuid, copy);
+            });
         }
     };
 
@@ -1122,8 +1548,17 @@ public final class IosBridgeEngine {
         clearGattQueue();
         clearAncsQueue();
 
-        BluetoothGattService ancs = gatt.getService(AncsProtocol.SERVICE_UUID);
-        BluetoothGattService ams  = gatt.getService(AmsProtocol.SERVICE_UUID);
+        BluetoothGattService ancs = null;
+        BluetoothGattService ams = null;
+        BluetoothGattService bat = null;
+        try {
+            ancs = gatt.getService(AncsProtocol.SERVICE_UUID);
+            ams  = gatt.getService(AmsProtocol.SERVICE_UUID);
+            bat  = gatt.getService(AncsProtocol.BATTERY_SERVICE_UUID);
+        } catch (SecurityException e) {
+            logDiagnostic("getService permission denied: " + e.getMessage());
+            return;
+        }
 
         // Galaxy Watch Broadcom BLE cache bug: 0 ANCS & 0 AMS services returned despite active link.
         if (ancs == null && ams == null) {
@@ -1135,20 +1570,26 @@ public final class IosBridgeEngine {
                 scheduleDelayedServiceDiscovery(gatt, RPA_AUTH_RETRY_DELAY_MS);
                 return;
             }
-        } else {
-            serviceDiscoveryRetries = 0;
+            statusDetail = "Enable 'Share System Notifications' on iPhone";
+            notifyState();
+            return;
         }
 
-        // 1. Apple ANCS (CRITICAL: subscribe to Data Source BEFORE Notification Source!)
+        // Confirmed iOS peer exposing ANCS and/or AMS — persist paired identity now
+        serviceDiscoveryRetries = 0;
+        cancelBondingWatchdog();
+        persistPairedDevice(safeGattDevice(gatt));
+        pairingMode = false;
+
+        // 1. Apple ANCS Data Source FIRST (must be armed before Notification Source begins firing!)
         if (ancs != null) {
             ancsNotifSrc = ancs.getCharacteristic(AncsProtocol.NOTIFICATION_SOURCE_UUID);
             ancsCtrlPt   = ancs.getCharacteristic(AncsProtocol.CONTROL_POINT_UUID);
             ancsDataSrc  = ancs.getCharacteristic(AncsProtocol.DATA_SOURCE_UUID);
             if (ancsDataSrc != null) enqueueEnableNotify(gatt, ancsDataSrc);
-            if (ancsNotifSrc != null) enqueueEnableNotify(gatt, ancsNotifSrc);
         } else {
-            statusDetail = "Enable 'Share System Notifications' on iPhone";
-            notifyState();
+            ancsNotifSrc = ancsCtrlPt = ancsDataSrc = null;
+            ancsReady = false;
         }
 
         // 2. Apple AMS (Music & Podcasts control)
@@ -1164,16 +1605,37 @@ public final class IosBridgeEngine {
                 enqueueWriteChar(gatt, amsEntityUpdate, AmsProtocol.buildRegisterTrackUpdates(),
                         BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
             }
+        } else {
+            amsRemoteCmd = amsEntityUpdate = amsEntityAttr = null;
+            amsReady = false;
         }
 
         // 3. Standard iOS Battery Level (0x180F / 0x2A19)
-        BluetoothGattService bat = gatt.getService(AncsProtocol.BATTERY_SERVICE_UUID);
         if (bat != null) {
             batteryLevelChar = bat.getCharacteristic(AncsProtocol.BATTERY_LEVEL_UUID);
             if (batteryLevelChar != null) {
                 enqueueReadChar(gatt, batteryLevelChar);
                 enqueueEnableNotify(gatt, batteryLevelChar);
             }
+        } else {
+            batteryLevelChar = null;
+        }
+
+        // 4. Subscribe to ANCS Notification Source LAST so Data Source, AMS, and Battery are ready
+        //    before iOS blasts pre-existing notification events.
+        if (ancsNotifSrc != null) {
+            enqueueEnableNotify(gatt, ancsNotifSrc);
+        } else if (ams != null) {
+            // AMS works even while iOS "Share System Notifications" is toggled off; mark CONNECTED
+            // and stop high-power advertising instead of hanging forever in DISCOVERING.
+            reconnectAttempt = 0;
+            authRetryCount = 0;
+            cancelReconnect();
+            stopAdvertising();
+            state = State.CONNECTED;
+            statusDetail = "Enable Share System Notifications on iPhone";
+            logDiagnostic("Enable Share System Notifications on iPhone");
+            notifyState();
         }
     }
 
@@ -1181,6 +1643,14 @@ public final class IosBridgeEngine {
         if (AncsProtocol.BATTERY_LEVEL_UUID.equals(uuid) && val.length >= 1) {
             iphoneBatteryPct = Math.max(0, Math.min(100, val[0] & 0xFF));
             notifyState();
+        } else if (AmsProtocol.ENTITY_ATTRIBUTE_UUID.equals(uuid)) {
+            int[] target = activeAmsAttrRead;
+            activeAmsAttrRead = null;
+            if (target != null && target.length == 2) {
+                String fullVal = new String(val, StandardCharsets.UTF_8);
+                media.applyAttributeValue(target[0], target[1], fullVal);
+                notifyState();
+            }
         }
     }
 
@@ -1201,7 +1671,12 @@ public final class IosBridgeEngine {
                 handleCompletedAncsResponse(resp);
             }
         } else if (AmsProtocol.ENTITY_UPDATE_UUID.equals(uuid)) {
-            media.applyEntityUpdate(data);
+            boolean truncated = media.applyEntityUpdate(data);
+            if (truncated && data.length >= 2 && gattClient != null && amsEntityAttr != null) {
+                int entityId = data[0] & 0xFF;
+                int attrId = data[1] & 0xFF;
+                enqueueAmsEntityAttrRead(gattClient, entityId, attrId);
+            }
             notifyState();
         } else if (AmsProtocol.REMOTE_COMMAND_UUID.equals(uuid)) {
             media.applySupportedCommands(data);
@@ -1213,27 +1688,62 @@ public final class IosBridgeEngine {
     }
 
     private void pumpAncsQueue() {
-        if (inFlightAncsReq != null || ancsReqQueue.isEmpty() || gattClient == null || ancsCtrlPt == null) return;
-        inFlightAncsReq = ancsReqQueue.pollFirst();
-        if (inFlightAncsReq == null) return;
+        BluetoothGatt gatt = gattClient;
+        BluetoothGattCharacteristic ctrl = ancsCtrlPt;
+        if (inFlightAncsReq != null || ancsReqQueue.isEmpty() || gatt == null || ctrl == null) return;
+        final AncsRequest req = ancsReqQueue.pollFirst();
+        if (req == null) return;
+        inFlightAncsReq = req;
 
-        if (inFlightAncsReq.isAppAttr) {
-            ancsAssembler.expectAppAttrs(inFlightAncsReq.expectedAttrCount);
-        } else {
-            ancsAssembler.expectNotificationAttrs(inFlightAncsReq.expectedAttrCount);
-        }
+        // Enqueue Control Point write; arm assembler & start timeout ONLY when the write actually executes!
+        gattOpQueue.addLast(() -> {
+            if (gattClient != gatt || ancsCtrlPt != ctrl || inFlightAncsReq != req) {
+                completeGattOp();
+                return;
+            }
+            if (req.isAppAttr) {
+                ancsAssembler.expectAppAttrs(req.expectedAttrCount);
+            } else {
+                ancsAssembler.expectNotificationAttrs(req.expectedAttrCount);
+            }
+            startAncsTimeout(req);
+            activeCtrlPtWriteReq = req;
+            boolean ok = writeCharacteristicCompat(
+                    gatt, ctrl, req.payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+            if (!ok) {
+                activeCtrlPtWriteReq = null;
+                abortInFlightAncsRequest(req);
+                completeGattOp();
+            }
+        });
+        pumpGattQueue();
+    }
 
-        enqueueWriteChar(gattClient, ancsCtrlPt, inFlightAncsReq.payload,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-
+    private void startAncsTimeout(final AncsRequest req) {
         if (ancsTimeoutTask != null) mainHandler.removeCallbacks(ancsTimeoutTask);
         ancsTimeoutTask = () -> {
-            // Timed out waiting for Data Source response: clear and continue queue
-            ancsAssembler.reset();
-            inFlightAncsReq = null;
-            pumpAncsQueue();
+            ancsTimeoutTask = null;
+            if (inFlightAncsReq != req) return;
+            abortInFlightAncsRequest(req);
         };
         mainHandler.postDelayed(ancsTimeoutTask, 3500L);
+    }
+
+    private void abortInFlightAncsRequest(AncsRequest req) {
+        if (req == null || inFlightAncsReq != req) return;
+        if (ancsTimeoutTask != null) {
+            mainHandler.removeCallbacks(ancsTimeoutTask);
+            ancsTimeoutTask = null;
+        }
+        if (activeCtrlPtWriteReq == req) {
+            activeCtrlPtWriteReq = null;
+        }
+        if (!req.isAppAttr && req.event != null) {
+            pendingEventsByUid.remove(req.event.uid);
+        }
+        ancsAssembler.reset();
+        inFlightAncsReq = null;
+        pumpAncsQueue();
     }
 
     private void handleCompletedAncsResponse(AncsProtocol.DataSourceAssembler.CompletedResponse resp) {
@@ -1323,6 +1833,16 @@ public final class IosBridgeEngine {
     }
 
     private void removeNotificationByUid(long uid) {
+        pendingEventsByUid.remove(uid);
+        if (!ancsReqQueue.isEmpty()) {
+            Iterator<AncsRequest> it = ancsReqQueue.iterator();
+            while (it.hasNext()) {
+                AncsRequest r = it.next();
+                if (!r.isAppAttr && r.event != null && r.event.uid == uid) {
+                    it.remove();
+                }
+            }
+        }
         boolean removed = false;
         for (int i = 0; i < notifications.size(); i++) {
             if (notifications.get(i).uid == uid) {
@@ -1331,10 +1851,11 @@ public final class IosBridgeEngine {
                 break;
             }
         }
-        if (activeIncomingCall != null && activeIncomingCall.uid == uid) {
+        boolean wasActiveCall = (activeIncomingCall != null && activeIncomingCall.uid == uid);
+        if (wasActiveCall) {
             activeIncomingCall = null;
         }
-        if (removed) {
+        if (removed || wasActiveCall) {
             for (Listener l : listeners) {
                 try { l.onNotificationRemoved(uid); } catch (Exception ignored) {}
             }
@@ -1346,22 +1867,30 @@ public final class IosBridgeEngine {
 
     /** Performs ANCS Positive (Answer call / Open) or Negative (Decline call / Dismiss) action. */
     public void performNotificationAction(long uid, boolean positive) {
-        if (gattClient == null || ancsCtrlPt == null) return;
-        byte[] cmd = AncsProtocol.buildPerformAction(uid, positive);
-        enqueueWriteChar(gattClient, ancsCtrlPt, cmd, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-        if (!positive) {
-            removeNotificationByUid(uid);
-        } else if (activeIncomingCall != null && activeIncomingCall.uid == uid) {
-            activeIncomingCall = null;
-            notifyState();
-        }
+        runOnMain(() -> {
+            BluetoothGatt gatt = gattClient;
+            BluetoothGattCharacteristic ctrl = ancsCtrlPt;
+            if (gatt == null || ctrl == null) return;
+            byte[] cmd = AncsProtocol.buildPerformAction(uid, positive);
+            enqueueWriteChar(gatt, ctrl, cmd, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+            if (!positive) {
+                removeNotificationByUid(uid);
+            } else if (activeIncomingCall != null && activeIncomingCall.uid == uid) {
+                activeIncomingCall = null;
+                notifyState();
+            }
+        });
     }
 
     /** Sends an Apple Media Service command (Play/Pause/Next/Prev/Vol+/Vol-). */
     public void sendMediaCommand(int amsCmd) {
-        if (gattClient == null || amsRemoteCmd == null) return;
-        enqueueWriteChar(gattClient, amsRemoteCmd, AmsProtocol.buildRemoteCommand(amsCmd),
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        runOnMain(() -> {
+            BluetoothGatt gatt = gattClient;
+            BluetoothGattCharacteristic cmdChar = amsRemoteCmd;
+            if (gatt == null || cmdChar == null) return;
+            enqueueWriteChar(gatt, cmdChar, AmsProtocol.buildRemoteCommand(amsCmd),
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        });
     }
 
     /**
@@ -1381,12 +1910,22 @@ public final class IosBridgeEngine {
             logDiagnostic("Find iPhone skipped: AMS Remote Command characteristic unavailable");
             return hint;
         }
-        boolean wasPlaying = media.isPlaying();
-        int[] sequence = buildFindIphoneAmsSequence(wasPlaying);
-        for (int cmd : sequence) {
-            enqueueWriteChar(gattClient, amsRemoteCmd, AmsProtocol.buildRemoteCommand(cmd),
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        if (media.supportedCommands.isEmpty() && !media.hasTrack()) {
+            String hint = "Open Music or a podcast on iPhone first so watch can trigger audio";
+            logDiagnostic("Find iPhone skipped: no active iOS media session");
+            return hint;
         }
+        final boolean wasPlaying = media.isPlaying();
+        final int[] sequence = buildFindIphoneAmsSequence(wasPlaying);
+        runOnMain(() -> {
+            BluetoothGatt gatt = gattClient;
+            BluetoothGattCharacteristic cmdChar = amsRemoteCmd;
+            if (gatt == null || cmdChar == null) return;
+            for (int cmd : sequence) {
+                enqueueWriteChar(gatt, cmdChar, AmsProtocol.buildRemoteCommand(cmd),
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+            }
+        });
         String msg = wasPlaying
                 ? "Pinging iPhone: boosting media volume"
                 : "Pinging iPhone: volume up + resume audio";
@@ -1395,31 +1934,79 @@ public final class IosBridgeEngine {
     }
 
     public void clearInboxLocally() {
-        notifications.clear();
-        activeIncomingCall = null;
-        notifyState();
+        runOnMain(() -> {
+            notifications.clear();
+            activeIncomingCall = null;
+            notifyState();
+        });
     }
 
     // ------------------------------------------------------------------ Serialized GATT Op Queue
 
+    @SuppressWarnings("deprecation")
+    private boolean writeCharacteristicCompat(BluetoothGatt gatt, BluetoothGattCharacteristic ch,
+                                              byte[] value, int writeType) {
+        if (gatt == null || ch == null || value == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                return gatt.writeCharacteristic(ch, value, writeType) == BluetoothStatusCodes.SUCCESS;
+            }
+            ch.setWriteType(writeType);
+            ch.setValue(value);
+            return gatt.writeCharacteristic(ch);
+        } catch (SecurityException e) {
+            logDiagnostic("writeCharacteristic permission denied: " + e.getMessage());
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean writeDescriptorCompat(BluetoothGatt gatt, BluetoothGattDescriptor desc, byte[] value) {
+        if (gatt == null || desc == null || value == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                return gatt.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS;
+            }
+            desc.setValue(value);
+            return gatt.writeDescriptor(desc);
+        } catch (SecurityException e) {
+            logDiagnostic("writeDescriptor permission denied: " + e.getMessage());
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void enqueueEnableNotify(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
         gattOpQueue.addLast(() -> {
             if (gattClient != gatt) { completeGattOp(); return; }
-            gatt.setCharacteristicNotification(ch, true);
+            try {
+                gatt.setCharacteristicNotification(ch, true);
+            } catch (SecurityException e) {
+                completeGattOp();
+                return;
+            } catch (Exception e) {
+                completeGattOp();
+                return;
+            }
             BluetoothGattDescriptor cccd = ch.getDescriptor(AncsProtocol.CCCD_UUID);
             if (cccd == null) { completeGattOp(); return; }
-            cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-            if (!gatt.writeDescriptor(cccd)) completeGattOp();
+            if (!writeDescriptorCompat(gatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                completeGattOp();
+            }
         });
         pumpGattQueue();
     }
 
     private void enqueueWriteChar(BluetoothGatt gatt, BluetoothGattCharacteristic ch, byte[] value, int writeType) {
+        final byte[] copy = (value != null) ? value.clone() : new byte[0];
         gattOpQueue.addLast(() -> {
             if (gattClient != gatt) { completeGattOp(); return; }
-            ch.setWriteType(writeType);
-            ch.setValue(value);
-            if (!gatt.writeCharacteristic(ch)) completeGattOp();
+            if (!writeCharacteristicCompat(gatt, ch, copy, writeType)) {
+                completeGattOp();
+            }
         });
         pumpGattQueue();
     }
@@ -1427,7 +2014,35 @@ public final class IosBridgeEngine {
     private void enqueueReadChar(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
         gattOpQueue.addLast(() -> {
             if (gattClient != gatt) { completeGattOp(); return; }
-            if (!gatt.readCharacteristic(ch)) completeGattOp();
+            boolean ok = false;
+            try {
+                ok = gatt.readCharacteristic(ch);
+            } catch (SecurityException ignored) {} catch (Exception ignored) {}
+            if (!ok) completeGattOp();
+        });
+        pumpGattQueue();
+    }
+
+    private void enqueueAmsEntityAttrRead(BluetoothGatt gatt, int entityId, int attrId) {
+        BluetoothGattCharacteristic attrChar = amsEntityAttr;
+        if (gatt == null || attrChar == null) return;
+        enqueueWriteChar(gatt, attrChar,
+                AmsProtocol.buildReadAttribute(entityId, attrId),
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        gattOpQueue.addLast(() -> {
+            if (gattClient != gatt || amsEntityAttr != attrChar) {
+                completeGattOp();
+                return;
+            }
+            activeAmsAttrRead = new int[]{entityId, attrId};
+            boolean ok = false;
+            try {
+                ok = gatt.readCharacteristic(attrChar);
+            } catch (SecurityException ignored) {} catch (Exception ignored) {}
+            if (!ok) {
+                activeAmsAttrRead = null;
+                completeGattOp();
+            }
         });
         pumpGattQueue();
     }
@@ -1437,8 +2052,13 @@ public final class IosBridgeEngine {
         Runnable next = gattOpQueue.pollFirst();
         if (next == null) return;
         gattOpInFlight = true;
+        final int token = ++gattOpToken;
         if (gattOpWatchdog != null) mainHandler.removeCallbacks(gattOpWatchdog);
         gattOpWatchdog = () -> {
+            if (gattOpToken != token || !gattOpInFlight) return;
+            gattOpWatchdog = null;
+            activeAmsAttrRead = null;
+            activeCtrlPtWriteReq = null;
             gattOpInFlight = false;
             pumpGattQueue();
         };
@@ -1451,6 +2071,7 @@ public final class IosBridgeEngine {
     }
 
     private void completeGattOp() {
+        gattOpToken++;
         if (gattOpWatchdog != null) {
             mainHandler.removeCallbacks(gattOpWatchdog);
             gattOpWatchdog = null;
@@ -1460,12 +2081,15 @@ public final class IosBridgeEngine {
     }
 
     private void clearGattQueue() {
+        gattOpToken++;
         if (gattOpWatchdog != null) {
             mainHandler.removeCallbacks(gattOpWatchdog);
             gattOpWatchdog = null;
         }
         gattOpQueue.clear();
         gattOpInFlight = false;
+        activeAmsAttrRead = null;
+        activeCtrlPtWriteReq = null;
     }
 
     private void clearAncsQueue() {
@@ -1475,15 +2099,19 @@ public final class IosBridgeEngine {
         }
         ancsReqQueue.clear();
         pendingEventsByUid.clear();
+        pendingAppAttrQueries.clear();
         inFlightAncsReq = null;
+        activeCtrlPtWriteReq = null;
         ancsAssembler.reset();
     }
 
-    // ------------------------------------------------------------------ Bond Receiver
+    // ------------------------------------------------------------------ Bond & Bluetooth Adapter State Receiver
 
     private void registerBondReceiver() {
         if (bondReceiverRegistered) return;
-        IntentFilter f = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        IntentFilter f = new IntentFilter();
+        f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) {
             appCtx.registerReceiver(bondReceiver, f, Context.RECEIVER_EXPORTED);
         } else {
@@ -1498,52 +2126,140 @@ public final class IosBridgeEngine {
         bondReceiverRegistered = false;
     }
 
+    private void handleBluetoothAdapterStateChanged(int btState) {
+        if (btState == BluetoothAdapter.STATE_TURNING_OFF || btState == BluetoothAdapter.STATE_OFF) {
+            logDiagnostic("Bluetooth turned off; releasing BLE handles");
+            cancelReconnect();
+            cancelDelayedDiscovery();
+            cancelBondingWatchdog();
+            cancelMtuFallback();
+            advertising = false;
+            advertiser = null;
+            connectedDevice = null;
+            closeGattClient(false);
+            closeGattServer();
+            ancsReady = false;
+            amsReady = false;
+            iphoneBatteryPct = -1;
+            activeIncomingCall = null;
+            pendingAppAttrQueries.clear();
+            media.reset();
+            state = State.IDLE;
+            statusDetail = "Turn on Bluetooth on watch";
+            notifyState();
+        } else if (btState == BluetoothAdapter.STATE_ON && bridgeActive) {
+            logDiagnostic("Bluetooth turned back on; recovering iOS bridge");
+            if (btMgr != null) btAdapter = btMgr.getAdapter();
+            startBridgeInternal(pairingMode);
+        }
+    }
+
     private final BroadcastReceiver bondReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (!BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(intent.getAction())) return;
-            BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            if (intent == null) return;
+            String action = intent.getAction();
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+                int btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                runOnMain(() -> handleBluetoothAdapterStateChanged(btState));
+                return;
+            }
+            if (!BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) return;
+
+            BluetoothDevice dev;
+            if (Build.VERSION.SDK_INT >= 33) {
+                dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+            } else {
+                @SuppressWarnings("deprecation")
+                BluetoothDevice legacy = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                dev = legacy;
+            }
             int bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR);
             int prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR);
             if (dev == null) return;
-            boolean matchesDevice = pendingResubscribeAfterBond
-                    || (connectedDevice != null && dev.getAddress().equalsIgnoreCase(connectedDevice.getAddress()))
-                    || (!pairedAddress.isEmpty() && pairedAddress.equalsIgnoreCase(dev.getAddress()))
-                    || (!pairedName.isEmpty() && pairedName.equalsIgnoreCase(safeDeviceName(dev)));
 
-            if (bondState == BluetoothDevice.BOND_BONDED && matchesDevice) {
-                pendingResubscribeAfterBond = false;
-                authRetryCount = 0;
-                serviceDiscoveryRetries = 0;
-                connectedDevice = dev;
-                if (!dev.getAddress().equalsIgnoreCase(pairedAddress)) {
-                    logDiagnostic("Bond completed on resolved iPhone address " + dev.getAddress());
-                    pairedAddress = dev.getAddress();
-                    prefs.edit().putString("paired_addr", pairedAddress).apply();
+            runOnMain(() -> {
+                String devAddr = safeDeviceAddress(dev);
+                String devName = safeDeviceName(dev);
+                BluetoothDevice cur = connectedDevice;
+                String curName = (cur != null) ? safeDeviceName(cur) : "";
+                boolean matchesDevice = (cur != null && !devAddr.isEmpty()
+                                && devAddr.equalsIgnoreCase(safeDeviceAddress(cur)))
+                        || (cur != null && !devName.isEmpty() && !curName.isEmpty()
+                                && devName.equalsIgnoreCase(curName))
+                        || (!pairedAddress.isEmpty() && !devAddr.isEmpty()
+                                && pairedAddress.equalsIgnoreCase(devAddr))
+                        || (!pairedName.isEmpty() && !devName.isEmpty()
+                                && pairedName.equalsIgnoreCase(devName));
+
+                if (!matchesDevice) return;
+
+                if (bondState == BluetoothDevice.BOND_BONDED) {
+                    cancelDelayedDiscovery();
+                    cancelBondingWatchdog();
+                    pendingResubscribeAfterBond = false;
+                    authRetryCount = 0;
+                    serviceDiscoveryRetries = 0;
+                    connectedDevice = dev;
+                    persistPairedDevice(dev);
+                    state = State.DISCOVERING;
+                    statusDetail = "Paired! Syncing iOS services…";
+                    notifyState();
+                    BluetoothGatt gatt = gattClient;
+                    if (gatt != null) {
+                        startMtuThenDiscover(gatt);
+                    } else {
+                        connectGattClient(dev, false, true);
+                    }
+                } else if (bondState == BluetoothDevice.BOND_NONE
+                        && prevState == BluetoothDevice.BOND_BONDING) {
+                    cancelBondingWatchdog();
+                    logDiagnostic("iOS pairing cancelled or expired — tap Pair iPhone to retry");
+                    pendingResubscribeAfterBond = false;
+                    statusDetail = "Pairing cancelled — tap Pair on iPhone";
+                    notifyState();
                 }
-                state = State.DISCOVERING;
-                statusDetail = "Paired! Syncing iOS services…";
-                notifyState();
-                if (gattClient != null) {
-                    if (!gattClient.requestMtu(247)) gattClient.discoverServices();
-                } else {
-                    connectGattClient(dev, false);
-                }
-            } else if (bondState == BluetoothDevice.BOND_NONE
-                    && prevState == BluetoothDevice.BOND_BONDING
-                    && matchesDevice) {
-                logDiagnostic("iOS pairing cancelled or expired — tap Pair iPhone to retry");
-                pendingResubscribeAfterBond = false;
-                statusDetail = "Pairing cancelled — tap Pair on iPhone";
-                notifyState();
-            }
+            });
         }
     };
 
+    private static BluetoothDevice safeGattDevice(BluetoothGatt gatt) {
+        if (gatt == null) return null;
+        try {
+            return gatt.getDevice();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static int safeBondState(BluetoothDevice d) {
+        if (d == null) return BluetoothDevice.BOND_NONE;
+        try {
+            return d.getBondState();
+        } catch (SecurityException e) {
+            return BluetoothDevice.BOND_NONE;
+        } catch (Exception e) {
+            return BluetoothDevice.BOND_NONE;
+        }
+    }
+
+    private static String safeDeviceAddress(BluetoothDevice d) {
+        if (d == null) return "";
+        try {
+            String a = d.getAddress();
+            return a != null ? a.trim() : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private static String safeDeviceName(BluetoothDevice d) {
+        if (d == null) return "";
         try {
             String n = d.getName();
             return n != null ? n.trim() : "";
+        } catch (SecurityException e) {
+            return "";
         } catch (Exception e) {
             return "";
         }

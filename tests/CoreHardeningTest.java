@@ -1,8 +1,14 @@
+import android.content.SharedPreferences;
+
 import com.iwearlink.watch.AmsProtocol;
+import com.iwearlink.watch.AncsBridgeService;
 import com.iwearlink.watch.IWearTileService;
 import com.iwearlink.watch.IosBridgeEngine;
 
+import java.lang.reflect.Proxy;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Host JVM unit tests for iWear Link Pro v2.0.0 BLE hardening, backoff scheduler,
@@ -153,6 +159,76 @@ public final class CoreHardeningTest {
         checkEq(norm.iphoneName, "", "WearSnapshot null name fallback");
         checkEq(norm.unreadCount, 0, "WearSnapshot clamps negative unread");
 
+        // 11. Regression: 31-byte legacy BLE scan response device name sizing (max 29 UTF-8 bytes)
+        check(!IosBridgeEngine.canFitDeviceNameInScanResponse(null), "null BT name does not fit");
+        check(!IosBridgeEngine.canFitDeviceNameInScanResponse(""), "empty BT name does not fit");
+        check(IosBridgeEngine.canFitDeviceNameInScanResponse("Galaxy Watch6 (1234)"), "20-byte Galaxy Watch name fits");
+        check(IosBridgeEngine.canFitDeviceNameInScanResponse("12345678901234567890123456789"), "exact 29-byte ASCII fits");
+        check(!IosBridgeEngine.canFitDeviceNameInScanResponse("123456789012345678901234567890"), "30-byte ASCII overflows 31-byte scanResp");
+        // Multi-byte UTF-8 check: 7x 4-byte emoji = 28 bytes (fits); 8x 4-byte emoji = 32 bytes (overflows despite length()==16)
+        String sevenEmoji = "\uD83D\uDE80\uD83D\uDE80\uD83D\uDE80\uD83D\uDE80\uD83D\uDE80\uD83D\uDE80\uD83D\uDE80";
+        String eightEmoji = sevenEmoji + "\uD83D\uDE80";
+        check(IosBridgeEngine.canFitDeviceNameInScanResponse(sevenEmoji), "28-byte UTF-8 emoji name fits");
+        check(!IosBridgeEngine.canFitDeviceNameInScanResponse(eightEmoji), "32-byte UTF-8 emoji name rejected");
+
+        // 12. Regression: Cold-process readWearSnapshot safety (never shows stale Connected/battery/unread)
+        check(IosBridgeEngine.peekInstance() == null, "engine singleton is absent in cold process");
+        Map<String, Object> staleStore = new HashMap<>();
+        staleStore.put(IosBridgeEngine.KEY_SNAP_CONNECTED, Boolean.TRUE);
+        staleStore.put(IosBridgeEngine.KEY_SNAP_STATE, "CONNECTED");
+        staleStore.put(IosBridgeEngine.KEY_SNAP_IPHONE_NAME, "Alex's iPhone");
+        staleStore.put(IosBridgeEngine.KEY_SNAP_BATTERY_PCT, 88);
+        staleStore.put(IosBridgeEngine.KEY_SNAP_UNREAD_COUNT, 7);
+        staleStore.put(IosBridgeEngine.KEY_SNAP_UPDATED_MS, 999_000L);
+        SharedPreferences stalePrefs = mockPrefs(staleStore);
+
+        IosBridgeEngine.WearSnapshot cold = IosBridgeEngine.readColdWearSnapshot(stalePrefs);
+        check(!cold.connected, "cold process snapshot MUST report connected=false despite stale prefs");
+        checkEq(cold.stateName, IosBridgeEngine.State.IDLE.name(), "cold process stateName MUST be IDLE");
+        checkEq(cold.batteryPct, -1, "cold process batteryPct MUST be -1");
+        checkEq(cold.unreadCount, 0, "cold process unreadCount MUST be 0");
+        checkEq(cold.iphoneName, "Alex's iPhone", "cold process preserves paired iPhone name");
+        checkEq(cold.updatedMs, 999_000L, "cold process preserves updatedMs");
+
+        Map<String, Object> fallbackNameStore = new HashMap<>();
+        fallbackNameStore.put("paired_name", "Work iPhone");
+        IosBridgeEngine.WearSnapshot coldFallbackName = IosBridgeEngine.readColdWearSnapshot(mockPrefs(fallbackNameStore));
+        check(!coldFallbackName.connected && coldFallbackName.batteryPct == -1 && coldFallbackName.unreadCount == 0,
+                "cold process fallback-name snapshot reports offline");
+        checkEq(coldFallbackName.iphoneName, "Work iPhone", "cold process falls back to paired_name");
+
+        // 13. Regression: AncsBridgeService connected-device permission guard null safety
+        check(!AncsBridgeService.hasConnectedDevicePermission(null), "null context safely returns false");
+
         System.out.println("IWEAR_CORE_HARDENING_VERIFIED checks=" + checks);
+    }
+
+    private static SharedPreferences mockPrefs(final Map<String, Object> values) {
+        return (SharedPreferences) Proxy.newProxyInstance(
+                SharedPreferences.class.getClassLoader(),
+                new Class<?>[]{SharedPreferences.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if ("getString".equals(name)) {
+                        Object v = values.get(args[0]);
+                        return (v instanceof String) ? v : args[1];
+                    }
+                    if ("getBoolean".equals(name)) {
+                        Object v = values.get(args[0]);
+                        return (v instanceof Boolean) ? v : args[1];
+                    }
+                    if ("getInt".equals(name)) {
+                        Object v = values.get(args[0]);
+                        return (v instanceof Integer) ? v : args[1];
+                    }
+                    if ("getLong".equals(name)) {
+                        Object v = values.get(args[0]);
+                        return (v instanceof Long) ? v : args[1];
+                    }
+                    if ("contains".equals(name)) {
+                        return values.containsKey(args[0]);
+                    }
+                    return null;
+                });
     }
 }

@@ -65,6 +65,7 @@ fetch_artifact "$GOOGLE_MAVEN" "androidx.core"             "core"               
 fetch_artifact "$GOOGLE_MAVEN" "androidx.lifecycle"        "lifecycle-runtime"       "2.5.1"  "aar"
 fetch_artifact "$GOOGLE_MAVEN" "androidx.lifecycle"        "lifecycle-common"        "2.5.1"  "jar"
 fetch_artifact "$GOOGLE_MAVEN" "androidx.arch.core"        "core-common"             "2.1.0"  "jar"
+fetch_artifact "$GOOGLE_MAVEN" "androidx.arch.core"        "core-runtime"            "2.1.0"  "aar"
 
 # Maven Central transitive runtime dependencies
 fetch_artifact "$MAVEN_CENTRAL" "com.google.guava"          "listenablefuture"        "1.0"    "jar"

@@ -11,7 +11,10 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Pure-Java offline persistence for iWear Link voice memos and quick wrist checklists.
@@ -67,8 +70,10 @@ public final class MemoStore {
     }
 
     private final File baseDir;
+    private final Object diskLock = new Object();
     private final List<VoiceMemoItem> voiceMemos = new ArrayList<>();
     private final List<ChecklistItem> checklists = new ArrayList<>();
+    private ExecutorService ioExecutor;
     private long idSeq = (System.nanoTime() & 0xFFFFL);
     private long revision = 0L;
 
@@ -112,9 +117,47 @@ public final class MemoStore {
     }
 
     public synchronized void save() {
-        ensureBaseDir();
-        writeMemosIndex();
-        writeChecklistsFiles();
+        String memosJson = serializeMemosIndexLocked();
+        String checklistsJson = serializeChecklistsJsonLocked();
+        String checklistsMd = exportChecklistsMarkdown();
+        synchronized (diskLock) {
+            ensureBaseDir();
+            writeUtf8FileAtomic(new File(baseDir, MEMOS_INDEX_FILE), memosJson);
+            writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_JSON_FILE), checklistsJson);
+            writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_TXT_FILE), checklistsMd);
+        }
+    }
+
+    /**
+     * Snapshots current in-memory state immediately and persists JSON/Markdown files atomically
+     * on a serialized background daemon thread to avoid blocking the Wear OS UI thread.
+     */
+    public void saveAsync() {
+        final String memosJson;
+        final String checklistsJson;
+        final String checklistsMd;
+        final ExecutorService exec;
+        synchronized (this) {
+            memosJson = serializeMemosIndexLocked();
+            checklistsJson = serializeChecklistsJsonLocked();
+            checklistsMd = exportChecklistsMarkdown();
+            if (ioExecutor == null || ioExecutor.isShutdown()) {
+                ioExecutor = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "iWearMemoStoreIO");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            exec = ioExecutor;
+        }
+        exec.execute(() -> {
+            synchronized (diskLock) {
+                ensureBaseDir();
+                writeUtf8FileAtomic(new File(baseDir, MEMOS_INDEX_FILE), memosJson);
+                writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_JSON_FILE), checklistsJson);
+                writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_TXT_FILE), checklistsMd);
+            }
+        });
     }
 
     private void loadMemosIndex() {
@@ -136,7 +179,7 @@ public final class MemoStore {
             long createdMs = asLong(m.get("createdMs"), 0L);
             long durationMs = asLong(m.get("durationMs"), 0L);
             long sizeBytes = asLong(m.get("sizeBytes"), 0L);
-            if (id.isEmpty() || filename.isEmpty()) continue;
+            if (id.isEmpty() || filename.isEmpty() || isTemporaryFilename(filename)) continue;
             voiceMemos.add(new VoiceMemoItem(id, filename, title, createdMs, durationMs, sizeBytes));
         }
     }
@@ -163,7 +206,7 @@ public final class MemoStore {
         }
     }
 
-    private void writeMemosIndex() {
+    private String serializeMemosIndexLocked() {
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\n  \"version\": 1,\n  \"memos\": [\n");
         for (int i = 0; i < voiceMemos.size(); i++) {
@@ -180,10 +223,10 @@ public final class MemoStore {
             sb.append('\n');
         }
         sb.append("  ]\n}\n");
-        writeUtf8FileAtomic(new File(baseDir, MEMOS_INDEX_FILE), sb.toString());
+        return sb.toString();
     }
 
-    private void writeChecklistsFiles() {
+    private String serializeChecklistsJsonLocked() {
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\n  \"version\": 1,\n  \"items\": [\n");
         for (int i = 0; i < checklists.size(); i++) {
@@ -198,8 +241,25 @@ public final class MemoStore {
             sb.append('\n');
         }
         sb.append("  ]\n}\n");
-        writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_JSON_FILE), sb.toString());
-        writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_TXT_FILE), exportChecklistsMarkdown());
+        return sb.toString();
+    }
+
+    private void writeMemosIndex() {
+        String json = serializeMemosIndexLocked();
+        synchronized (diskLock) {
+            ensureBaseDir();
+            writeUtf8FileAtomic(new File(baseDir, MEMOS_INDEX_FILE), json);
+        }
+    }
+
+    private void writeChecklistsFiles() {
+        String json = serializeChecklistsJsonLocked();
+        String md = exportChecklistsMarkdown();
+        synchronized (diskLock) {
+            ensureBaseDir();
+            writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_JSON_FILE), json);
+            writeUtf8FileAtomic(new File(baseDir, CHECKLISTS_TXT_FILE), md);
+        }
     }
 
     // ------------------------------------------------------------------ Voice Memos API
@@ -215,8 +275,8 @@ public final class MemoStore {
             throw new IllegalArgumentException("VoiceMemoItem must not be null");
         }
         String safeFile = safeBasename(item.filename);
-        if (safeFile.isEmpty()) {
-            throw new IllegalArgumentException("VoiceMemoItem filename must not be blank");
+        if (safeFile.isEmpty() || isTemporaryFilename(safeFile)) {
+            throw new IllegalArgumentException("VoiceMemoItem filename must be a finalized audio file");
         }
         long created = item.createdMs > 0L ? item.createdMs : System.currentTimeMillis();
         String id = item.id.trim().isEmpty() ? nextId("memo", created) : item.id.trim();
@@ -294,6 +354,37 @@ public final class MemoStore {
 
     public synchronized List<VoiceMemoItem> listVoiceMemos() {
         return Collections.unmodifiableList(new ArrayList<>(voiceMemos));
+    }
+
+    /**
+     * Returns true if {@code filename} is a temporary staging file ({@code .part} in-progress
+     * recording or {@code .tmp} atomic write buffer) that must never be indexed or exposed.
+     */
+    public static boolean isTemporaryFilename(String filename) {
+        if (filename == null) return false;
+        String low = filename.trim().toLowerCase(Locale.US);
+        return low.endsWith(".part") || low.endsWith(".tmp");
+    }
+
+    /**
+     * Lists finalized audio clip files inside {@code baseDir}, strictly excluding in-progress
+     * {@code .part} recordings and {@code .tmp} staging files.
+     */
+    public synchronized List<File> listExposedAudioFiles() {
+        List<File> out = new ArrayList<>();
+        if (!baseDir.isDirectory()) return out;
+        File[] files = baseDir.listFiles();
+        if (files == null) return out;
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (isTemporaryFilename(name)) continue;
+            String low = name.toLowerCase(Locale.US);
+            if (low.endsWith(".m4a") || low.endsWith(".aac") || low.endsWith(".wav")) {
+                out.add(f);
+            }
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ Checklists API
@@ -485,7 +576,11 @@ public final class MemoStore {
             out.write(bytes);
             out.getFD().sync();
         } catch (IOException e) {
-            // Direct fallback write
+            // Remove partial or failed staging .tmp file before direct fallback write
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
             try (FileOutputStream out = new FileOutputStream(target)) {
                 out.write(bytes);
             } catch (IOException ignored) {
@@ -497,8 +592,10 @@ public final class MemoStore {
                 out.write(bytes);
             } catch (IOException ignored) {
             } finally {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
+                if (tmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
             }
         }
     }

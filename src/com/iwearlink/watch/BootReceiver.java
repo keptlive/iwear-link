@@ -8,10 +8,13 @@ import android.content.Intent;
 public final class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
+        if (context == null || intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
+        if (!AncsBridgeService.hasConnectedDevicePermission(context)) return;
         IosBridgeEngine eng = IosBridgeEngine.get(context);
         if (eng.autoReconnect && eng.hasPairedIphone()) {
-            AncsBridgeService.start(context, false);
+            try {
+                AncsBridgeService.start(context, false);
+            } catch (Exception ignored) {}
         }
     }
 }

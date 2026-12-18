@@ -1,0 +1,7 @@
+- Fixed 31-byte BLE Legacy Scan Response overflow on Galaxy Watch 4/5/6/7 & Pixel Watch so iPhone pairing advertises reliably out of the box
+- Fixed first-time iOS pairing survival across "Pair" + "Allow Notifications" dialogs and added GATT onServiceChanged rediscovery
+- Fixed GATT server self-disconnect loop, earbud pairing hijack, Bluetooth toggle recovery, and Android 14/15 BootReceiver / startForeground safety
+- Added dedicated WorkoutTrackingService (health|location) so GPS & Heart Rate keep tracking after wrist-down, plus monotonic GPS distance and GPX pause splits
+- Upgraded Local Wi-Fi Safari Portal to multi-threaded worker pool (zero Safari preconnect/audio stall), strict LAN-only IP detection, Wear OS Wi-Fi keep-awake, and full-screen centered round-watch QR display
+- Made Bluetooth HID Camera Shutter lazy on the Shutter tab (restoring iPhone virtual keyboard elsewhere), added Classic BT discoverability flow, and added AudioFocus + .m4a.part safe recording for Voice Memos
+- Added Wear OS rotary bezel/crown scrolling and Android 15 predictive back navigation

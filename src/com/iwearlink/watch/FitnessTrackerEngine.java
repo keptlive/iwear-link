@@ -13,6 +13,7 @@ import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -47,6 +48,9 @@ public final class FitnessTrackerEngine {
     private static final double EARTH_RADIUS_M = 6371000.0;
     private static final long TICK_INTERVAL_MS = 1000L;
     private static final long INDOOR_SAMPLE_INTERVAL_MS = 5000L;
+    private static final long MAX_INITIAL_GPS_AGE_MS = 15_000L;
+    private static final int MAX_CONSECUTIVE_GPS_REJECTS = 4;
+    private static final double MIN_GPS_STEP_METERS = 1.5;
 
     public enum SessionState {
         IDLE("Ready"),
@@ -68,13 +72,20 @@ public final class FitnessTrackerEngine {
         public final double lon;
         public final double altM;
         public final int hrBpm;
+        /** True when this point begins a new GPX {@code <trkseg>} (e.g. after a pause break). */
+        public final boolean newSegment;
 
         public TrackPoint(long timeMs, double lat, double lon, double altM, int hrBpm) {
+            this(timeMs, lat, lon, altM, hrBpm, false);
+        }
+
+        public TrackPoint(long timeMs, double lat, double lon, double altM, int hrBpm, boolean newSegment) {
             this.timeMs = timeMs;
             this.lat = lat;
             this.lon = lon;
             this.altM = altM;
             this.hrBpm = hrBpm;
+            this.newSegment = newSegment;
         }
 
         public boolean hasValidCoords() {
@@ -88,6 +99,7 @@ public final class FitnessTrackerEngine {
         public final String type;
         public final long startMs;
         public final long endMs;
+        public final long activeDurationMs;
         public final int steps;
         public final int avgHr;
         public final int maxHr;
@@ -97,10 +109,20 @@ public final class FitnessTrackerEngine {
         public WorkoutRecord(String id, String type, long startMs, long endMs,
                              int steps, int avgHr, int maxHr, double distanceM,
                              List<TrackPoint> points) {
+            this(id, type, startMs, endMs, Math.max(0L, Math.max(startMs, endMs) - startMs),
+                    steps, avgHr, maxHr, distanceM, points);
+        }
+
+        public WorkoutRecord(String id, String type, long startMs, long endMs,
+                             long activeDurationMs, int steps, int avgHr, int maxHr,
+                             double distanceM, List<TrackPoint> points) {
             this.id = id != null ? id : "workout";
             this.type = (type != null && !type.isEmpty()) ? type : "Walk";
             this.startMs = startMs;
             this.endMs = Math.max(startMs, endMs);
+            this.activeDurationMs = activeDurationMs > 0L
+                    ? activeDurationMs
+                    : Math.max(0L, this.endMs - this.startMs);
             this.steps = Math.max(0, steps);
             this.avgHr = Math.max(0, avgHr);
             this.maxHr = Math.max(0, maxHr);
@@ -111,7 +133,7 @@ public final class FitnessTrackerEngine {
         }
 
         public long durationMs() {
-            return Math.max(0L, endMs - startMs);
+            return activeDurationMs > 0L ? activeDurationMs : Math.max(0L, endMs - startMs);
         }
     }
 
@@ -134,6 +156,33 @@ public final class FitnessTrackerEngine {
         double a = sinLat * sinLat + Math.cos(rLat1) * Math.cos(rLat2) * sinLon * sinLon;
         double c = 2.0 * Math.atan2(Math.sqrt(Math.max(0.0, a)), Math.sqrt(Math.max(0.0, 1.0 - a)));
         return EARTH_RADIUS_M * c;
+    }
+
+    /** Estimates indoor/pre-GPS stride distance in meters for a workout type and step count. */
+    public static double computeStrideDistanceM(String workoutType, int steps) {
+        int s = Math.max(0, steps);
+        double strideM;
+        String t = workoutType != null ? workoutType : "Walk";
+        switch (t) {
+            case "Run":   strideM = 0.95; break;
+            case "Hike":  strideM = 0.70; break;
+            case "Cycle": strideM = 0.0;  break;
+            default:      strideM = 0.72; break;
+        }
+        return s * strideM;
+    }
+
+    /**
+     * Pure-Java monotonic distance helper: returns indoor stride estimate prior to GPS lock,
+     * and {@code preGpsDistanceM + gpsDistanceM} once the first GPS fix locks so distance never
+     * jumps backwards on outdoor acquisition.
+     */
+    public static double computeLiveDistanceM(int gpsPointCount, double preGpsDistanceM,
+                                              double gpsDistanceM, String workoutType, int steps) {
+        if (gpsPointCount >= 1) {
+            return Math.max(0.0, preGpsDistanceM) + Math.max(0.0, gpsDistanceM);
+        }
+        return computeStrideDistanceM(workoutType, steps);
     }
 
     /** Formats running/walking pace as {@code M:SS /km}, or {@code --:-- /km} if too short. */
@@ -196,8 +245,19 @@ public final class FitnessTrackerEngine {
         sb.append("    <type>").append(escapeXml(w.type)).append("</type>\n");
         sb.append("    <trkseg>\n");
 
+        boolean splitBeforeNext = false;
+        int pointsInCurrentSeg = 0;
         for (TrackPoint pt : w.points) {
+            if (pt.newSegment && pointsInCurrentSeg > 0) {
+                splitBeforeNext = true;
+            }
             if (!pt.hasValidCoords()) continue;
+            if (splitBeforeNext) {
+                sb.append("    </trkseg>\n");
+                sb.append("    <trkseg>\n");
+                pointsInCurrentSeg = 0;
+                splitBeforeNext = false;
+            }
             sb.append(String.format(Locale.US,
                     "      <trkpt lat=\"%.6f\" lon=\"%.6f\">\n", pt.lat, pt.lon));
             sb.append(String.format(Locale.US, "        <ele>%.1f</ele>\n",
@@ -211,6 +271,7 @@ public final class FitnessTrackerEngine {
                 sb.append("        </extensions>\n");
             }
             sb.append("      </trkpt>\n");
+            pointsInCurrentSeg++;
         }
 
         sb.append("    </trkseg>\n");
@@ -256,6 +317,7 @@ public final class FitnessTrackerEngine {
         sb.append("  \"type\": \"").append(escapeJson(w.type)).append("\",\n");
         sb.append("  \"startMs\": ").append(w.startMs).append(",\n");
         sb.append("  \"endMs\": ").append(w.endMs).append(",\n");
+        sb.append("  \"activeDurationMs\": ").append(w.durationMs()).append(",\n");
         sb.append("  \"steps\": ").append(w.steps).append(",\n");
         sb.append("  \"avgHr\": ").append(w.avgHr).append(",\n");
         sb.append("  \"maxHr\": ").append(w.maxHr).append(",\n");
@@ -270,7 +332,11 @@ public final class FitnessTrackerEngine {
                     ? String.format(Locale.US, "%.6f", p.lon) : "null");
             sb.append(",\"alt\":").append(Double.isFinite(p.altM)
                     ? String.format(Locale.US, "%.1f", p.altM) : "0.0");
-            sb.append(",\"hr\":").append(p.hrBpm).append('}');
+            sb.append(",\"hr\":").append(p.hrBpm);
+            if (p.newSegment) {
+                sb.append(",\"seg\":1");
+            }
+            sb.append('}');
             if (i + 1 < w.points.size()) sb.append(',');
             sb.append('\n');
         }
@@ -288,6 +354,7 @@ public final class FitnessTrackerEngine {
             if (id == null || id.isEmpty()) return null;
             long startMs = readJsonLong(json, "startMs", 0L);
             long endMs = readJsonLong(json, "endMs", startMs);
+            long activeDurationMs = readJsonLong(json, "activeDurationMs", Math.max(0L, endMs - startMs));
             int steps = (int) readJsonLong(json, "steps", 0L);
             int avgHr = (int) readJsonLong(json, "avgHr", 0L);
             int maxHr = (int) readJsonLong(json, "maxHr", 0L);
@@ -311,12 +378,15 @@ public final class FitnessTrackerEngine {
                         double lon = readJsonDouble(obj, "lon", Double.NaN);
                         double alt = readJsonDouble(obj, "alt", 0.0);
                         int hr = (int) readJsonLong(obj, "hr", 0L);
-                        pts.add(new TrackPoint(t, lat, lon, alt, hr));
+                        boolean newSeg = readJsonLong(obj, "seg", 0L) != 0L
+                                || "true".equals(readJsonRawValue(obj, "newSegment"));
+                        pts.add(new TrackPoint(t, lat, lon, alt, hr, newSeg));
                         pos = objEnd + 1;
                     }
                 }
             }
-            return new WorkoutRecord(id, type, startMs, endMs, steps, avgHr, maxHr, distanceM, pts);
+            return new WorkoutRecord(id, type, startMs, endMs, activeDurationMs,
+                    steps, avgHr, maxHr, distanceM, pts);
         } catch (Exception e) {
             return null;
         }
@@ -467,13 +537,18 @@ public final class FitnessTrackerEngine {
 
     private int accumulatedStepsBeforeSeg = 0;
     private int segmentStepBaseline = -1;
+    private int lastKnownCumulativeSteps = -1;
     private int liveSteps = 0;
 
+    private double preGpsDistanceM = 0.0;
     private double gpsDistanceM = 0.0;
     private boolean hasLastGps = false;
     private double lastGpsLat = 0.0;
     private double lastGpsLon = 0.0;
     private long lastGpsTimeMs = 0L;
+    private long lastAnyGpsFixWallMs = 0L;
+    private int consecutiveRejectedGps = 0;
+    private boolean pendingNewSegment = false;
     private int gpsPointCount = 0;
     private long lastIndoorPointMs = 0L;
     private boolean gpsActive = false;
@@ -535,9 +610,8 @@ public final class FitnessTrackerEngine {
     public synchronized void startWorkout(String type) {
         if (sessionState != SessionState.IDLE) return;
         activeType = normalizeType(type);
-        long now = System.currentTimeMillis();
-        sessionStartWallMs = now;
-        activeSegmentStartMs = now;
+        sessionStartWallMs = System.currentTimeMillis();
+        activeSegmentStartMs = SystemClock.elapsedRealtime();
         accumulatedActiveMs = 0L;
 
         liveHrBpm = 0;
@@ -547,17 +621,23 @@ public final class FitnessTrackerEngine {
 
         accumulatedStepsBeforeSeg = 0;
         segmentStepBaseline = -1;
+        lastKnownCumulativeSteps = -1;
         liveSteps = 0;
 
+        preGpsDistanceM = 0.0;
         gpsDistanceM = 0.0;
         hasLastGps = false;
         lastGpsTimeMs = 0L;
+        lastAnyGpsFixWallMs = 0L;
+        consecutiveRejectedGps = 0;
+        pendingNewSegment = false;
         gpsPointCount = 0;
         lastIndoorPointMs = 0L;
         activePoints.clear();
 
         sessionState = SessionState.RECORDING;
         startSensorsAndLocation();
+        WorkoutTrackingService.start(appCtx);
         mainHandler.removeCallbacks(tickRunnable);
         mainHandler.postDelayed(tickRunnable, TICK_INTERVAL_MS);
         notifyListeners();
@@ -565,22 +645,34 @@ public final class FitnessTrackerEngine {
 
     public synchronized void pauseWorkout() {
         if (sessionState != SessionState.RECORDING) return;
-        long now = System.currentTimeMillis();
-        accumulatedActiveMs += Math.max(0L, now - activeSegmentStartMs);
+        long nowElapsed = SystemClock.elapsedRealtime();
+        accumulatedActiveMs += Math.max(0L, nowElapsed - activeSegmentStartMs);
         accumulatedStepsBeforeSeg = liveSteps;
         segmentStepBaseline = -1;
         hasLastGps = false; // Avoid connecting straight line across paused teleport
+        consecutiveRejectedGps = 0;
+        if (gpsPointCount > 0) {
+            pendingNewSegment = true;
+        }
+        liveHrBpm = 0;
         sessionState = SessionState.PAUSED;
+        // Stop HR PPG LEDs & GPS radio during pause while keeping hardware step counter updated
+        stopHrAndGpsSensors();
         mainHandler.removeCallbacks(tickRunnable);
         notifyListeners();
     }
 
     public synchronized void resumeWorkout() {
         if (sessionState != SessionState.PAUSED) return;
-        activeSegmentStartMs = System.currentTimeMillis();
-        segmentStepBaseline = -1;
+        activeSegmentStartMs = SystemClock.elapsedRealtime();
+        segmentStepBaseline = (lastKnownCumulativeSteps >= 0) ? lastKnownCumulativeSteps : -1;
         hasLastGps = false;
+        consecutiveRejectedGps = 0;
+        if (gpsPointCount > 0) {
+            pendingNewSegment = true;
+        }
         sessionState = SessionState.RECORDING;
+        startHrAndGpsSensors();
         mainHandler.removeCallbacks(tickRunnable);
         mainHandler.postDelayed(tickRunnable, TICK_INTERVAL_MS);
         notifyListeners();
@@ -588,15 +680,15 @@ public final class FitnessTrackerEngine {
 
     public synchronized WorkoutRecord finishAndSaveWorkout() {
         if (sessionState == SessionState.IDLE) return null;
-        long elapsed = getElapsedMs();
-        long endMs = sessionStartWallMs + Math.max(1000L, elapsed);
+        long activeElapsed = Math.max(1000L, getElapsedMs());
+        long endMs = Math.max(sessionStartWallMs + 1000L, System.currentTimeMillis());
         int avgHr = hrSamples > 0 ? (int) Math.round((double) hrSum / hrSamples) : liveHrBpm;
         int maxHr = Math.max(maxHrBpm, avgHr);
         double finalDist = getLiveDistanceM();
 
         String id = generateWorkoutId(activeType, sessionStartWallMs);
         WorkoutRecord rec = new WorkoutRecord(
-                id, activeType, sessionStartWallMs, endMs,
+                id, activeType, sessionStartWallMs, endMs, activeElapsed,
                 liveSteps, avgHr, maxHr, finalDist, activePoints);
 
         resetSessionInternal();
@@ -683,18 +775,26 @@ public final class FitnessTrackerEngine {
 
     private void resetSessionInternal() {
         stopSensorsAndLocation();
+        WorkoutTrackingService.stop(appCtx);
         mainHandler.removeCallbacks(tickRunnable);
         sessionState = SessionState.IDLE;
         accumulatedActiveMs = 0L;
+        activeSegmentStartMs = 0L;
         liveHrBpm = 0;
         hrSum = 0L;
         hrSamples = 0;
         maxHrBpm = 0;
         accumulatedStepsBeforeSeg = 0;
         segmentStepBaseline = -1;
+        lastKnownCumulativeSteps = -1;
         liveSteps = 0;
+        preGpsDistanceM = 0.0;
         gpsDistanceM = 0.0;
         hasLastGps = false;
+        lastGpsTimeMs = 0L;
+        lastAnyGpsFixWallMs = 0L;
+        consecutiveRejectedGps = 0;
+        pendingNewSegment = false;
         gpsPointCount = 0;
         activePoints.clear();
     }
@@ -718,7 +818,7 @@ public final class FitnessTrackerEngine {
 
     public synchronized long getElapsedMs() {
         if (sessionState == SessionState.RECORDING) {
-            return accumulatedActiveMs + Math.max(0L, System.currentTimeMillis() - activeSegmentStartMs);
+            return accumulatedActiveMs + Math.max(0L, SystemClock.elapsedRealtime() - activeSegmentStartMs);
         }
         return accumulatedActiveMs;
     }
@@ -740,18 +840,7 @@ public final class FitnessTrackerEngine {
     }
 
     public synchronized double getLiveDistanceM() {
-        if (gpsPointCount >= 2 || gpsDistanceM >= 1.0) {
-            return gpsDistanceM;
-        }
-        // Indoor stride fallback when GPS is not locked
-        double strideM;
-        switch (activeType) {
-            case "Run":   strideM = 0.95; break;
-            case "Hike":  strideM = 0.70; break;
-            case "Cycle": strideM = 0.0;  break;
-            default:      strideM = 0.72; break;
-        }
-        return liveSteps * strideM;
+        return computeLiveDistanceM(gpsPointCount, preGpsDistanceM, gpsDistanceM, activeType, liveSteps);
     }
 
     public synchronized boolean isGpsActive() {
@@ -841,9 +930,35 @@ public final class FitnessTrackerEngine {
     }
 
     private static void writeUtf8File(File file, String content) {
-        try (FileOutputStream fos = new FileOutputStream(file)) {
-            fos.write(content.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ignored) {
+        if (file == null || content == null) return;
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        File parent = file.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, file.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(bytes);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (IOException ignored) {
+            }
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(file)) {
+            try (FileOutputStream fos = new FileOutputStream(file)) {
+                fos.write(bytes);
+                fos.flush();
+            } catch (IOException ignored) {
+            } finally {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
         }
     }
 
@@ -875,16 +990,51 @@ public final class FitnessTrackerEngine {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    public boolean hasActivityRecognitionPermission() {
+        return appCtx.checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
     @SuppressLint("MissingPermission")
     private void startSensorsAndLocation() {
         stopSensorsAndLocation();
 
         if (sensorManager != null) {
             sensorBridge = new SensorBridge();
-            hrSensorRegistered = sensorBridge.register(sensorManager, Sensor.TYPE_HEART_RATE, SensorManager.SENSOR_DELAY_NORMAL);
-            stepSensorRegistered = sensorBridge.register(sensorManager, Sensor.TYPE_STEP_COUNTER, SensorManager.SENSOR_DELAY_UI);
+            hrSensorRegistered = sensorBridge.registerHr(sensorManager);
+            stepSensorRegistered = sensorBridge.registerStep(sensorManager);
         }
 
+        startGpsOnly();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startHrAndGpsSensors() {
+        if (sensorManager != null) {
+            if (sensorBridge == null) {
+                sensorBridge = new SensorBridge();
+            }
+            if (!hrSensorRegistered) {
+                hrSensorRegistered = sensorBridge.registerHr(sensorManager);
+            }
+            if (!stepSensorRegistered) {
+                stepSensorRegistered = sensorBridge.registerStep(sensorManager);
+            }
+        }
+        startGpsOnly();
+    }
+
+    private void stopHrAndGpsSensors() {
+        if (sensorManager != null && sensorBridge != null && hrSensorRegistered) {
+            sensorBridge.unregisterHr(sensorManager);
+        }
+        hrSensorRegistered = false;
+        stopGpsOnly();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startGpsOnly() {
+        stopGpsOnly();
         gpsActive = false;
         if (locationManager != null && hasLocationPermission()) {
             locationBridge = new LocationBridge();
@@ -893,14 +1043,7 @@ public final class FitnessTrackerEngine {
         }
     }
 
-    private void stopSensorsAndLocation() {
-        if (sensorManager != null && sensorBridge != null) {
-            sensorBridge.unregister(sensorManager);
-        }
-        sensorBridge = null;
-        hrSensorRegistered = false;
-        stepSensorRegistered = false;
-
+    private void stopGpsOnly() {
         if (locationManager != null && locationBridge != null) {
             locationBridge.stopGps(locationManager);
         }
@@ -908,9 +1051,34 @@ public final class FitnessTrackerEngine {
         gpsActive = false;
     }
 
+    private void stopSensorsAndLocation() {
+        if (sensorManager != null && sensorBridge != null) {
+            sensorBridge.unregisterAll(sensorManager);
+        }
+        sensorBridge = null;
+        hrSensorRegistered = false;
+        stepSensorRegistered = false;
+
+        stopGpsOnly();
+    }
+
+    private synchronized void onHeartRateOffWrist() {
+        if (liveHrBpm != 0) {
+            liveHrBpm = 0;
+            notifyListeners();
+        }
+    }
+
     private synchronized void onHeartRateSample(int bpm) {
         if (sessionState != SessionState.RECORDING) return;
-        if (bpm <= 0 || bpm > 240) return;
+        if (bpm <= 0) {
+            if (liveHrBpm != 0) {
+                liveHrBpm = 0;
+                notifyListeners();
+            }
+            return;
+        }
+        if (bpm > 240) return;
 
         liveHrBpm = bpm;
         hrSum += bpm;
@@ -919,14 +1087,15 @@ public final class FitnessTrackerEngine {
 
         long now = System.currentTimeMillis();
         // Record indoor HR time-series samples whenever GPS isn't supplying track points
-        if (now - lastGpsTimeMs > 10_000L && now - lastIndoorPointMs >= INDOOR_SAMPLE_INTERVAL_MS) {
-            activePoints.add(new TrackPoint(now, Double.NaN, Double.NaN, 0.0, bpm));
+        if (now - lastAnyGpsFixWallMs > 10_000L && now - lastIndoorPointMs >= INDOOR_SAMPLE_INTERVAL_MS) {
+            activePoints.add(new TrackPoint(now, Double.NaN, Double.NaN, 0.0, bpm, false));
             lastIndoorPointMs = now;
         }
         notifyListeners();
     }
 
     private synchronized void onStepCounterEvent(int cumulativeSteps) {
+        lastKnownCumulativeSteps = cumulativeSteps;
         if (sessionState != SessionState.RECORDING) return;
         if (segmentStepBaseline < 0 || cumulativeSteps < segmentStepBaseline) {
             segmentStepBaseline = cumulativeSteps;
@@ -935,45 +1104,118 @@ public final class FitnessTrackerEngine {
         notifyListeners();
     }
 
+    private static long computeLocationAgeMs(Location loc) {
+        long elapsedNanos = loc.getElapsedRealtimeNanos();
+        if (elapsedNanos > 0L) {
+            return Math.max(0L, (SystemClock.elapsedRealtimeNanos() - elapsedNanos) / 1_000_000L);
+        }
+        long t = loc.getTime();
+        if (t > 0L) {
+            return Math.max(0L, System.currentTimeMillis() - t);
+        }
+        return 0L;
+    }
+
     private synchronized void onLocationSample(Location loc) {
         if (sessionState != SessionState.RECORDING || loc == null) return;
         if (loc.hasAccuracy() && loc.getAccuracy() > 50f) return;
 
+        // Reject stale cached initial fixes when establishing a new GPS anchor
+        if (!hasLastGps && computeLocationAgeMs(loc) > MAX_INITIAL_GPS_AGE_MS) {
+            return;
+        }
+
         double lat = loc.getLatitude();
         double lon = loc.getLongitude();
         double alt = loc.hasAltitude() ? loc.getAltitude() : 0.0;
-        long tMs = loc.getTime() > 0 ? loc.getTime() : System.currentTimeMillis();
+        long nowWall = System.currentTimeMillis();
+        long tMs = loc.getTime() > 0L ? loc.getTime() : nowWall;
 
-        if (hasLastGps) {
-            double deltaM = haversineMeters(lastGpsLat, lastGpsLon, lat, lon);
-            double dtSec = Math.max(0.5, (tMs - lastGpsTimeMs) / 1000.0);
-            // Reject impossible GPS teleport spikes (> 45 m/s)
-            if (deltaM / dtSec > 45.0) return;
-            if (deltaM >= 1.5) {
-                gpsDistanceM += deltaM;
+        if (!hasLastGps) {
+            boolean startsSeg = pendingNewSegment && gpsPointCount > 0;
+            if (gpsPointCount == 0) {
+                // Snapshot pre-GPS indoor stride distance so total distance never drops on lock
+                preGpsDistanceM = computeStrideDistanceM(activeType, liveSteps);
             }
+            pendingNewSegment = false;
+            lastGpsLat = lat;
+            lastGpsLon = lon;
+            lastGpsTimeMs = tMs;
+            lastAnyGpsFixWallMs = nowWall;
+            hasLastGps = true;
+            consecutiveRejectedGps = 0;
+            gpsPointCount++;
+            activePoints.add(new TrackPoint(tMs, lat, lon, alt, liveHrBpm, startsSeg));
+            notifyListeners();
+            return;
         }
 
-        lastGpsLat = lat;
-        lastGpsLon = lon;
-        lastGpsTimeMs = tMs;
-        hasLastGps = true;
-        gpsPointCount++;
-        activePoints.add(new TrackPoint(tMs, lat, lon, alt, liveHrBpm));
-        notifyListeners();
+        double deltaM = haversineMeters(lastGpsLat, lastGpsLon, lat, lon);
+        double dtSec = Math.max(0.5, (tMs - lastGpsTimeMs) / 1000.0);
+        // Reject impossible GPS teleport spikes (> 45 m/s), but re-anchor after 4 consecutive
+        // rejections so a single wild initial fix can never permanently lock out tracking.
+        if (deltaM / dtSec > 45.0) {
+            consecutiveRejectedGps++;
+            if (consecutiveRejectedGps >= MAX_CONSECUTIVE_GPS_REJECTS) {
+                lastGpsLat = lat;
+                lastGpsLon = lon;
+                lastGpsTimeMs = tMs;
+                lastAnyGpsFixWallMs = nowWall;
+                consecutiveRejectedGps = 0;
+                gpsPointCount++;
+                activePoints.add(new TrackPoint(tMs, lat, lon, alt, liveHrBpm, true));
+                notifyListeners();
+            }
+            return;
+        }
+
+        consecutiveRejectedGps = 0;
+        lastAnyGpsFixWallMs = nowWall;
+
+        // Only advance the GPS anchor once movement reaches >= 1.5 m (prevents slow-walk creep)
+        if (deltaM >= MIN_GPS_STEP_METERS) {
+            gpsDistanceM += deltaM;
+            lastGpsLat = lat;
+            lastGpsLon = lon;
+            lastGpsTimeMs = tMs;
+            gpsPointCount++;
+            activePoints.add(new TrackPoint(tMs, lat, lon, alt, liveHrBpm, false));
+            notifyListeners();
+        }
     }
 
     private final class SensorBridge implements SensorEventListener {
-        boolean register(SensorManager sm, int sensorType, int delay) {
+        private Sensor hrSensor;
+        private Sensor stepSensor;
+
+        boolean registerHr(SensorManager sm) {
             try {
-                Sensor s = sm.getDefaultSensor(sensorType);
-                return s != null && sm.registerListener(this, s, delay);
+                hrSensor = sm.getDefaultSensor(Sensor.TYPE_HEART_RATE);
+                return hrSensor != null && sm.registerListener(this, hrSensor, SensorManager.SENSOR_DELAY_NORMAL);
             } catch (SecurityException ignored) {
                 return false;
             }
         }
 
-        void unregister(SensorManager sm) {
+        boolean registerStep(SensorManager sm) {
+            try {
+                stepSensor = sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER);
+                return stepSensor != null && sm.registerListener(this, stepSensor, SensorManager.SENSOR_DELAY_UI);
+            } catch (SecurityException ignored) {
+                return false;
+            }
+        }
+
+        void unregisterHr(SensorManager sm) {
+            try {
+                if (hrSensor != null) {
+                    sm.unregisterListener(this, hrSensor);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void unregisterAll(SensorManager sm) {
             try {
                 sm.unregisterListener(this);
             } catch (Throwable ignored) {
@@ -985,6 +1227,10 @@ public final class FitnessTrackerEngine {
             if (event == null || event.values == null || event.values.length == 0) return;
             int type = event.sensor.getType();
             if (type == Sensor.TYPE_HEART_RATE) {
+                if (event.accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
+                    onHeartRateOffWrist();
+                    return;
+                }
                 onHeartRateSample(Math.round(event.values[0]));
             } else if (type == Sensor.TYPE_STEP_COUNTER) {
                 onStepCounterEvent(Math.round(event.values[0]));
@@ -993,6 +1239,10 @@ public final class FitnessTrackerEngine {
 
         @Override
         public void onAccuracyChanged(Sensor sensor, int accuracy) {
+            if (sensor != null && sensor.getType() == Sensor.TYPE_HEART_RATE
+                    && accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) {
+                onHeartRateOffWrist();
+            }
         }
     }
 
@@ -1030,10 +1280,24 @@ public final class FitnessTrackerEngine {
 
         @Override
         public void onProviderEnabled(String provider) {
+            if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                synchronized (FitnessTrackerEngine.this) {
+                    if (sessionState == SessionState.RECORDING && locationBridge == this) {
+                        gpsActive = true;
+                    }
+                }
+                notifyListeners();
+            }
         }
 
         @Override
         public void onProviderDisabled(String provider) {
+            if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                synchronized (FitnessTrackerEngine.this) {
+                    gpsActive = false;
+                }
+                notifyListeners();
+            }
         }
     }
 }

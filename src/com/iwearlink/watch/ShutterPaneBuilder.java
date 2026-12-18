@@ -1,6 +1,7 @@
 package com.iwearlink.watch;
 
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.content.Intent;
 import android.graphics.Typeface;
@@ -24,8 +25,10 @@ import java.util.List;
  * Self-contained round-AMOLED Wear OS UI pane for the Bluetooth HID iPhone Camera Shutter
  * and Presentation Clicker.
  *
- * <p>Matches the pure-black {@code iWear Link} dark theme with circular safe insets for
- * Galaxy Watch 4/5/6/7 and Pixel Watch displays.
+ * <p>Uses lazy HID lifecycle via {@link #onTabSelected()}, {@link #onTabUnselected()},
+ * {@link #onResume()}, {@link #onPause()}, and {@link #onDestroy()} so the watch only holds
+ * a Bluetooth HID keyboard connection when the Shutter tab is active (preventing iOS from
+ * hiding the iPhone's virtual keyboard while the user is on other tabs or away from the app).
  */
 public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
 
@@ -49,7 +52,9 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
     private final CameraShutterEngine engine;
 
     private boolean destroyed = false;
+    private boolean tabSelected = false;
     private boolean hostPickerExpanded = false;
+    private int refreshGen = 0;
 
     // Views
     private ScrollView rootView;
@@ -58,6 +63,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
     private TextView connSubTxt;
     private Button hostPickerBtn;
     private Button reconnectBtn;
+    private Button pairDiscoverableBtn;
     private LinearLayout hostListContainer;
 
     private FrameLayout shutterOuterRing;
@@ -78,7 +84,10 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         this.engine = CameraShutterEngine.get(activity);
     }
 
-    /** Builds the circular-inset ScrollView pane and binds live HID state updates. */
+    /**
+     * Builds the circular-inset ScrollView pane without eagerly starting the HID profile.
+     * HID is started lazily when {@link #onTabSelected()} or {@link #onResume()} (while selected) runs.
+     */
     public View build() {
         destroyed = false;
 
@@ -94,7 +103,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         col.setGravity(Gravity.CENTER_HORIZONTAL);
         col.setPadding(dp(4), dp(2), dp(4), dp(36));
 
-        // 1. Live Connection Badge + Bonded Host Picker / Reconnect
+        // 1. Live Connection Badge + Bonded Host Picker / Reconnect / Pair Discoverable
         col.addView(buildConnectionCard(), fullWidthLp(dp(10)));
 
         // 2. Giant 96dp Tactile Circular SHUTTER Button
@@ -125,16 +134,75 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         engine.addListener(this);
-        if (engine.hasBluetoothPermission()) {
-            engine.start();
-        }
         refresh();
         return rootView;
     }
 
+    // ------------------------------------------------------------------ Lazy HID Lifecycle
+
+    /** Called when the user selects the Shutter tab: starts HID if BT Connect permission is granted. */
+    public void onTabSelected() {
+        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+        tabSelected = true;
+        engine.addListener(this);
+        int before = refreshGen;
+        if (engine.hasBluetoothPermission()) {
+            engine.start();
+        }
+        if (refreshGen == before) {
+            refresh();
+        }
+    }
+
+    /**
+     * Called when the user leaves the Shutter tab: stops HID immediately (unless a countdown or
+     * burst is currently active) so iOS restores the iPhone on-screen virtual keyboard.
+     */
+    public void onTabUnselected() {
+        tabSelected = false;
+        if (destroyed) return;
+        if (!engine.isCountdownOrBurstActive()) {
+            engine.stop();
+        }
+    }
+
+    /** Called from Activity.onResume(): attaches listener, refreshes UI, and starts HID if selected. */
+    public void onResume() {
+        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+        engine.addListener(this);
+        int before = refreshGen;
+        if (tabSelected && engine.hasBluetoothPermission()) {
+            engine.start();
+        }
+        if (refreshGen == before) {
+            refresh();
+        }
+    }
+
+    /** Called from Activity.onPause(): detaches listener and stops HID if no countdown/burst is active. */
+    public void onPause() {
+        engine.removeListener(this);
+        if (!engine.isCountdownOrBurstActive()) {
+            engine.stop();
+        }
+    }
+
+    /** Detaches listeners and releases the HID profile cleanly unless undergoing a config change. */
+    public void onDestroy() {
+        if (destroyed) return;
+        destroyed = true;
+        tabSelected = false;
+        engine.removeListener(this);
+        if (!activity.isChangingConfigurations()) {
+            engine.cancelCountdown();
+            engine.stop();
+        }
+    }
+
     /** Refreshes all connection indicators, shutter button state, chips, and host picker rows. */
     public void refresh() {
-        if (destroyed || rootView == null) return;
+        if (destroyed || rootView == null || activity.isFinishing() || activity.isDestroyed()) return;
+        refreshGen++;
 
         boolean hasPerm = engine.hasBluetoothPermission();
         boolean connected = engine.hostConnected;
@@ -144,7 +212,10 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
 
         // 1. Connection badge card
         if (connected) {
-            connBadgeTxt.setText("● iPhone HID Ready");
+            String hostName = (engine.connectedHostName != null && !engine.connectedHostName.isEmpty())
+                    ? engine.connectedHostName
+                    : "HID Host";
+            connBadgeTxt.setText("● " + hostName + " Ready");
             connBadgeTxt.setTextColor(C_EMERALD);
             styleRounded(connCard, C_CARD, dp(14), C_EMERALD);
         } else if (connecting) {
@@ -179,6 +250,8 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
             styleRounded(reconnectBtn, C_EMERALD, dp(12), C_EMERALD);
             reconnectBtn.setTextColor(C_INK);
         }
+
+        pairDiscoverableBtn.setVisibility((!connected || hostPickerExpanded) ? View.VISIBLE : View.GONE);
 
         rebuildHostPickerList(hasPerm);
 
@@ -241,19 +314,13 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         slideBlackBtn.setAlpha(clickerAlpha);
     }
 
-    /** Detaches listeners, cancels active countdowns, and releases the HID profile cleanly. */
-    public void onDestroy() {
-        if (destroyed) return;
-        destroyed = true;
-        engine.removeListener(this);
-        engine.cancelCountdown();
-        engine.stop();
-    }
-
     @Override
     public void onShutterStateChanged() {
         if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
-        activity.runOnUiThread(this::refresh);
+        activity.runOnUiThread(() -> {
+            if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+            refresh();
+        });
     }
 
     // ------------------------------------------------------------------ Section Builders
@@ -304,7 +371,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
                 engine.disconnectHost();
             } else {
                 boolean started = engine.reconnectPreferredHost();
-                if (!started) {
+                if (!started && !hostPickerExpanded) {
                     hostPickerExpanded = true;
                     refresh();
                 }
@@ -314,6 +381,15 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         btnRow.addView(hostPickerBtn, weightMarginLp(1f, dp(3)));
         btnRow.addView(reconnectBtn, weightMarginLp(1.2f, dp(3)));
         connCard.addView(btnRow, fullWidthLp(0));
+
+        pairDiscoverableBtn = makeCompactButton("Pair iPhone (Discoverable)", C_CARD_HI, C_CYAN, 10f);
+        styleRounded(pairDiscoverableBtn, C_CARD_HI, dp(12), C_CYAN);
+        pairDiscoverableBtn.setSingleLine(true);
+        pairDiscoverableBtn.setEllipsize(TextUtils.TruncateAt.END);
+        pairDiscoverableBtn.setOnClickListener(v -> launchDiscoverablePairing());
+        LinearLayout.LayoutParams pairLp = fullWidthLp(0);
+        pairLp.topMargin = dp(6);
+        connCard.addView(pairDiscoverableBtn, pairLp);
 
         hostListContainer = new LinearLayout(activity);
         hostListContainer.setOrientation(LinearLayout.VERTICAL);
@@ -345,14 +421,14 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
 
         if (hosts.isEmpty()) {
             TextView empty = new TextView(activity);
-            empty.setText("No paired Bluetooth hosts found. Pair your iPhone in Watch Bluetooth Settings first.");
+            empty.setText("No paired Bluetooth hosts found. Tap Pair iPhone (Discoverable) above, then connect in iPhone Settings › Bluetooth.");
             empty.setTextColor(C_MUTED);
             empty.setTextSize(9.5f);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(4), dp(2), dp(4), dp(5));
             hostListContainer.addView(empty, fullWidthLp(dp(4)));
 
-            Button btSettings = makeCompactButton("Open Bluetooth Settings", C_CARD_HI, C_CYAN, 10f);
+            Button btSettings = makeCompactButton("Open Bluetooth Settings", C_CARD_HI, C_MUTED, 10f);
             btSettings.setOnClickListener(v -> openBluetoothSettings());
             hostListContainer.addView(btSettings, fullWidthLp(0));
             return;
@@ -362,22 +438,41 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         for (int i = 0; i < shown; i++) {
             final BluetoothDevice dev = hosts.get(i);
             String name = CameraShutterEngine.safeDeviceName(dev);
+            boolean isBleOnly = !CameraShutterEngine.isHidCapableDeviceType(
+                    CameraShutterEngine.safeDeviceType(dev));
             boolean isActive = engine.hostConnected
                     && dev.getAddress() != null
                     && dev.getAddress().equals(activeAddr);
 
-            Button row = makeCompactButton(
-                    isActive ? ("● " + name) : name,
-                    isActive ? C_CARD_HI : C_BG,
-                    isActive ? C_EMERALD : C_WHITE,
-                    10f);
+            String label;
+            if (isActive) {
+                label = "● " + name;
+            } else if (isBleOnly) {
+                label = name + " (BLE only)";
+            } else {
+                label = name;
+            }
+
+            int bg = isActive ? C_CARD_HI : C_BG;
+            int fg = isActive ? C_EMERALD : (isBleOnly ? C_MUTED : C_WHITE);
+            int stroke = isActive ? C_EMERALD : C_LINE;
+
+            Button row = makeCompactButton(label, bg, fg, 10f);
             row.setSingleLine(true);
             row.setEllipsize(TextUtils.TruncateAt.END);
-            styleRounded(row, isActive ? C_CARD_HI : C_BG, dp(10), isActive ? C_EMERALD : C_LINE);
+            styleRounded(row, bg, dp(10), stroke);
             row.setOnClickListener(v -> {
-                hostPickerExpanded = false;
-                engine.connectToHost(dev);
-                refresh();
+                if (isBleOnly) {
+                    engine.connectToHost(dev);
+                    toast("BLE-only bond — tap Pair iPhone (Discoverable)");
+                } else {
+                    hostPickerExpanded = false;
+                    int before = refreshGen;
+                    engine.connectToHost(dev);
+                    if (refreshGen == before) {
+                        refresh();
+                    }
+                }
             });
             hostListContainer.addView(row, fullWidthLp(dp(4)));
         }
@@ -434,10 +529,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         for (int i = 0; i < HidDescriptor.TIMER_OPTIONS_SEC.length; i++) {
             final int delaySec = HidDescriptor.TIMER_OPTIONS_SEC[i];
             Button chip = makeCompactButton(TIMER_LABELS[i], C_CARD, C_MUTED, 10.5f);
-            chip.setOnClickListener(v -> {
-                engine.setSelectedDelaySec(delaySec);
-                refresh();
-            });
+            chip.setOnClickListener(v -> engine.setSelectedDelaySec(delaySec));
             timerChips[i] = chip;
             row.addView(chip, weightMarginLp(1f, dp(2)));
         }
@@ -452,10 +544,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
         for (int i = 0; i < HidDescriptor.BURST_OPTIONS.length; i++) {
             final int burst = HidDescriptor.BURST_OPTIONS[i];
             Button chip = makeCompactButton(BURST_LABELS[i], C_CARD, C_MUTED, 10.5f);
-            chip.setOnClickListener(v -> {
-                engine.setSelectedBurst(burst);
-                refresh();
-            });
+            chip.setOnClickListener(v -> engine.setSelectedBurst(burst));
             burstChips[i] = chip;
             row.addView(chip, weightMarginLp(1f, dp(2.5f)));
         }
@@ -506,7 +595,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
     private void onShutterTapped() {
         animateShutterPulse();
 
-        if (engine.isCountdownActive() || engine.burstInProgress) {
+        if (engine.isCountdownOrBurstActive()) {
             engine.cancelCountdown();
             return;
         }
@@ -515,9 +604,12 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
             return;
         }
         if (!engine.hostConnected) {
-            engine.reconnectPreferredHost();
             hostPickerExpanded = true;
-            refresh();
+            int before = refreshGen;
+            engine.reconnectPreferredHost();
+            if (refreshGen == before) {
+                refresh();
+            }
             toast("Connect iPhone Bluetooth first");
             return;
         }
@@ -535,13 +627,32 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
             return;
         }
         if (!engine.hostConnected) {
-            engine.reconnectPreferredHost();
             hostPickerExpanded = true;
-            refresh();
+            int before = refreshGen;
+            engine.reconnectPreferredHost();
+            if (refreshGen == before) {
+                refresh();
+            }
             toast("Connect to iPhone / Mac first");
             return;
         }
         action.run();
+    }
+
+    private void launchDiscoverablePairing() {
+        if (!engine.hasBluetoothPermission()) {
+            requestBtPermission();
+            return;
+        }
+        engine.start();
+        try {
+            Intent discoverable = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
+            discoverable.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120);
+            activity.startActivity(discoverable);
+            toast("Open iPhone Settings › Bluetooth & tap this watch");
+        } catch (Exception e) {
+            openBluetoothSettings();
+        }
     }
 
     private void requestBtPermission() {
@@ -563,13 +674,14 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
     }
 
     private void animateShutterPulse() {
-        if (shutterOuterRing == null) return;
+        if (destroyed || shutterOuterRing == null) return;
         shutterOuterRing.animate()
                 .scaleX(0.92f)
                 .scaleY(0.92f)
                 .setDuration(65)
                 .withEndAction(() -> {
-                    if (shutterOuterRing != null) {
+                    if (!destroyed && shutterOuterRing != null
+                            && !activity.isFinishing() && !activity.isDestroyed()) {
                         shutterOuterRing.animate().scaleX(1f).scaleY(1f).setDuration(90).start();
                     }
                 })
@@ -652,6 +764,7 @@ public final class ShutterPaneBuilder implements CameraShutterEngine.Listener {
     }
 
     private void toast(String msg) {
+        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
         Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show();
     }
 }

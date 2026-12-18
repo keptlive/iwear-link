@@ -1,6 +1,7 @@
 package com.iwearlink.watch;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -8,8 +9,6 @@ import android.os.Bundle;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.View;
-import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -24,6 +23,7 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
     private IosBridgeEngine engine;
     private long callUid = -1L;
     private TextView callerTxt, subTxt;
+    private boolean listenerRegistered = false;
 
     private int dp(float v) {
         return Math.round(TypedValue.applyDimension(
@@ -40,8 +40,16 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         engine = IosBridgeEngine.get(this);
-        callUid = getIntent().getLongExtra(AncsBridgeService.EXTRA_UID, -1L);
-        AncsProtocol.NotificationDetail call = resolveCall();
+        Intent startIntent = getIntent();
+        callUid = (startIntent != null) ? startIntent.getLongExtra(AncsBridgeService.EXTRA_UID, -1L) : -1L;
+
+        AncsProtocol.NotificationDetail call = resolveActiveCall();
+        if (call == null || engine.state != IosBridgeEngine.State.CONNECTED) {
+            AncsBridgeService.cancelVibration(this);
+            if (callUid >= 0) AncsBridgeService.cancelWearNotification(this, callUid);
+            finish();
+            return;
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -58,7 +66,6 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
         root.addView(badge);
 
         callerTxt = new TextView(this);
-        callerTxt.setText(call != null && !call.title.isEmpty() ? call.title : "iPhone Caller");
         callerTxt.setTextColor(0xFFF2F6FA);
         callerTxt.setTextSize(18f);
         callerTxt.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
@@ -69,12 +76,13 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
         root.addView(callerTxt);
 
         subTxt = new TextView(this);
-        subTxt.setText(call != null ? call.appName : "Phone");
         subTxt.setTextColor(0xFF8EA1B5);
         subTxt.setTextSize(11.5f);
         subTxt.setGravity(Gravity.CENTER);
         subTxt.setPadding(0, 0, 0, dp(16));
         root.addView(subTxt);
+
+        updateCallerViews(call);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -83,14 +91,22 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
         Button decline = makeRoundAction("✕", 0xFFEF4444, 0xFFFFFFFF);
         decline.setContentDescription("Decline call");
         decline.setOnClickListener(v -> {
-            if (callUid >= 0) engine.performNotificationAction(callUid, false);
+            AncsBridgeService.cancelVibration(this);
+            if (callUid >= 0) {
+                AncsBridgeService.cancelWearNotification(this, callUid);
+                engine.performNotificationAction(callUid, false);
+            }
             finish();
         });
 
         Button answer = makeRoundAction("✓", 0xFF22C55E, 0xFF04140A);
         answer.setContentDescription("Answer call");
         answer.setOnClickListener(v -> {
-            if (callUid >= 0) engine.performNotificationAction(callUid, true);
+            AncsBridgeService.cancelVibration(this);
+            if (callUid >= 0) {
+                AncsBridgeService.cancelWearNotification(this, callUid);
+                engine.performNotificationAction(callUid, true);
+            }
             finish();
         });
 
@@ -103,15 +119,70 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
         root.addView(row);
 
         setContentView(root);
+
+        engine.addListener(this);
+        listenerRegistered = true;
+
+        // Re-verify after listener registration in case the call ended right before addListener()
+        if (resolveActiveCall() == null || engine.state != IosBridgeEngine.State.CONNECTED) {
+            AncsBridgeService.cancelVibration(this);
+            if (callUid >= 0) AncsBridgeService.cancelWearNotification(this, callUid);
+            finish();
+        }
     }
 
-    private AncsProtocol.NotificationDetail resolveCall() {
-        if (engine.activeIncomingCall != null && (callUid < 0 || engine.activeIncomingCall.uid == callUid)) {
-            callUid = engine.activeIncomingCall.uid;
-            return engine.activeIncomingCall;
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null) {
+            callUid = intent.getLongExtra(AncsBridgeService.EXTRA_UID, -1L);
         }
-        for (AncsProtocol.NotificationDetail d : engine.notifications) {
-            if (d.uid == callUid) return d;
+        AncsProtocol.NotificationDetail call = resolveActiveCall();
+        if (call == null || engine.state != IosBridgeEngine.State.CONNECTED) {
+            AncsBridgeService.cancelVibration(this);
+            if (callUid >= 0) AncsBridgeService.cancelWearNotification(this, callUid);
+            finish();
+            return;
+        }
+        updateCallerViews(call);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (engine == null || resolveActiveCall() == null || engine.state != IosBridgeEngine.State.CONNECTED) {
+            AncsBridgeService.cancelVibration(this);
+            if (callUid >= 0) AncsBridgeService.cancelWearNotification(this, callUid);
+            if (!isFinishing()) finish();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (listenerRegistered && engine != null) {
+            engine.removeListener(this);
+            listenerRegistered = false;
+        }
+        super.onDestroy();
+    }
+
+    private void updateCallerViews(AncsProtocol.NotificationDetail call) {
+        if (callerTxt != null) {
+            callerTxt.setText(call != null && !call.title.isEmpty() ? call.title : "iPhone Caller");
+        }
+        if (subTxt != null) {
+            subTxt.setText(call != null && !call.appName.isEmpty() ? call.appName : "Phone");
+        }
+    }
+
+    private AncsProtocol.NotificationDetail resolveActiveCall() {
+        if (engine == null) return null;
+        AncsProtocol.NotificationDetail active = engine.activeIncomingCall;
+        if (active == null) return null;
+        if (callUid < 0 || active.uid == callUid) {
+            callUid = active.uid;
+            return active;
         }
         return null;
     }
@@ -131,24 +202,31 @@ public final class IncomingCallActivity extends Activity implements IosBridgeEng
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        engine.addListener(this);
+    public void onStateChanged() {
+        if (engine == null || engine.state != IosBridgeEngine.State.CONNECTED
+                || resolveActiveCall() == null) {
+            runOnUiThread(() -> {
+                AncsBridgeService.cancelVibration(this);
+                if (!isFinishing()) finish();
+            });
+        }
     }
 
     @Override
-    protected void onPause() {
-        engine.removeListener(this);
-        super.onPause();
+    public void onNotificationAlert(AncsProtocol.NotificationDetail detail, BridgeFilter.Decision decision) {
+        if (decision == BridgeFilter.Decision.ALERT_INCOMING_CALL && detail != null) {
+            callUid = detail.uid;
+            runOnUiThread(() -> updateCallerViews(detail));
+        }
     }
-
-    @Override public void onStateChanged() {}
-    @Override public void onNotificationAlert(AncsProtocol.NotificationDetail detail, BridgeFilter.Decision decision) {}
 
     @Override
     public void onNotificationRemoved(long uid) {
         if (uid == callUid) {
-            runOnUiThread(this::finish);
+            runOnUiThread(() -> {
+                AncsBridgeService.cancelVibration(this);
+                if (!isFinishing()) finish();
+            });
         }
     }
 }

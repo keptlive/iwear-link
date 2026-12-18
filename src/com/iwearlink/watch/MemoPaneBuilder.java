@@ -51,8 +51,11 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
     private static final int MODE_VOICE     = 0;
     private static final int MODE_CHECKLIST = 1;
 
-    private static final String[] PRESET_ROW_1 = {"Groceries", "Call back", "Idea"};
-    private static final String[] PRESET_ROW_2 = {"Errand", "Follow up"};
+    private static final String[][] PRESET_ROWS = {
+            {"Groceries", "Call back"},
+            {"Idea", "Errand"},
+            {"Follow up"}
+    };
 
     private final Activity activity;
     private final Runnable onRequestMicPerm;
@@ -85,7 +88,11 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
     private LinearLayout checklistItemsContainer;
     private Button clearDoneBtn;
 
-    // Change tracking so 150ms level ticks never churn list rows or drop EditText focus
+    // Change tracking so 150ms level ticks never churn drawables, list rows, or drop EditText focus
+    private int lastStyledMode = -1;
+    private Boolean lastStyledRecording = null;
+    private Boolean lastStyledMicPerm = null;
+    private String lastErrorShown = null;
     private long lastVoiceRevision = -1L;
     private String lastPlayingId = null;
     private boolean lastRecordingStateForList = false;
@@ -103,6 +110,14 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
 
     public View build() {
         destroyed = false;
+        lastStyledMode = -1;
+        lastStyledRecording = null;
+        lastStyledMicPerm = null;
+        lastErrorShown = null;
+        lastVoiceRevision = -1L;
+        lastPlayingId = null;
+        lastRecordingStateForList = false;
+        lastChecklistRevision = -1L;
         engine.addListener(this);
 
         rootScroll = new ScrollView(activity);
@@ -145,28 +160,35 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
     }
 
     public void refresh() {
-        if (destroyed || rootScroll == null) return;
+        if (destroyed || rootScroll == null || activity.isFinishing() || activity.isDestroyed()) return;
 
-        // Segmented toggle styling
+        // Segmented toggle styling — restyle backgrounds only when activeMode changes
         boolean voiceActive = (activeMode == MODE_VOICE);
-        styleRounded(voiceTabBtn, voiceActive ? CARD_HI : CARD, dp(12), voiceActive ? CYAN : LINE);
-        voiceTabBtn.setTextColor(voiceActive ? WHITE : MUTED);
-        styleRounded(checklistTabBtn, !voiceActive ? CARD_HI : CARD, dp(12), !voiceActive ? EMERALD : LINE);
-        checklistTabBtn.setTextColor(!voiceActive ? WHITE : MUTED);
+        if (lastStyledMode != activeMode) {
+            lastStyledMode = activeMode;
+            styleRounded(voiceTabBtn, voiceActive ? CARD_HI : CARD, dp(12), voiceActive ? CYAN : LINE);
+            voiceTabBtn.setTextColor(voiceActive ? WHITE : MUTED);
+            styleRounded(checklistTabBtn, !voiceActive ? CARD_HI : CARD, dp(12), !voiceActive ? EMERALD : LINE);
+            checklistTabBtn.setTextColor(!voiceActive ? WHITE : MUTED);
 
-        voiceSection.setVisibility(voiceActive ? View.VISIBLE : View.GONE);
-        checklistSection.setVisibility(!voiceActive ? View.VISIBLE : View.GONE);
-
-        // Error banner
-        String err = engine.getLastError();
-        if (err != null && !err.isEmpty()) {
-            errorBanner.setText("⚠ " + err);
-            errorBanner.setVisibility(View.VISIBLE);
-        } else {
-            errorBanner.setVisibility(View.GONE);
+            voiceSection.setVisibility(voiceActive ? View.VISIBLE : View.GONE);
+            checklistSection.setVisibility(!voiceActive ? View.VISIBLE : View.GONE);
         }
 
-        // Update live voice recorder chrome (lightweight — runs smoothly at 150ms ticks)
+        // Error banner — update only when error text changes
+        String err = engine.getLastError();
+        String normErr = (err != null) ? err : "";
+        if (!Objects.equals(lastErrorShown, normErr)) {
+            lastErrorShown = normErr;
+            if (!normErr.isEmpty()) {
+                errorBanner.setText("⚠ " + normErr);
+                errorBanner.setVisibility(View.VISIBLE);
+            } else {
+                errorBanner.setVisibility(View.GONE);
+            }
+        }
+
+        // Update live voice recorder chrome (zero drawable allocations during 150ms ticks)
         updateLiveRecorderChrome();
 
         long rev = engine.getStore().getRevision();
@@ -190,16 +212,36 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
         }
     }
 
+    /** Called from Activity.onResume(): attaches listener and syncs live UI state. */
+    public void onResume() {
+        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+        engine.addListener(this);
+        refresh();
+    }
+
+    /** Called from Activity.onPause(): detaches listener and hides the checklist IME cleanly. */
+    public void onPause() {
+        engine.removeListener(this);
+        hideKeyboard();
+    }
+
     public void onDestroy() {
+        if (destroyed) return;
         destroyed = true;
         engine.removeListener(this);
-        engine.stopAll();
+        hideKeyboard();
+        if (!activity.isChangingConfigurations()) {
+            engine.stopAll();
+        }
     }
 
     @Override
     public void onMemoStateChanged() {
-        if (destroyed) return;
-        activity.runOnUiThread(this::refresh);
+        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+        activity.runOnUiThread(() -> {
+            if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+            refresh();
+        });
     }
 
     // ------------------------------------------------------------------ Segmented Toggle
@@ -313,27 +355,37 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
 
     private void updateLiveRecorderChrome() {
         boolean rec = engine.isRecording();
+        boolean hasPerm = engine.hasMicPermission();
+        if (lastStyledRecording == null || lastStyledRecording != rec
+                || (!rec && (lastStyledMicPerm == null || lastStyledMicPerm != hasPerm))) {
+            lastStyledRecording = rec;
+            lastStyledMicPerm = hasPerm;
+            if (rec) {
+                recordBtn.setText("■ STOP");
+                recordBtn.setTextColor(WHITE);
+                styleRounded(recordBtn, CORAL, dp(33), CORAL);
+                styleRounded(recorderCard, CARD, dp(16), CORAL);
+                timerTxt.setTextColor(CORAL);
+                recorderHintTxt.setText("Recording mono .m4a…");
+                recorderHintTxt.setTextColor(WHITE);
+            } else {
+                recordBtn.setText("● REC");
+                recordBtn.setTextColor(INK);
+                styleRounded(recordBtn, EMERALD, dp(33), EMERALD);
+                styleRounded(recorderCard, CARD, dp(16), LINE);
+                timerTxt.setText("00:00");
+                timerTxt.setTextColor(WHITE);
+                recorderHintTxt.setText(hasPerm
+                        ? "Offline AAC · Tap to record"
+                        : "Mic permission needed");
+                recorderHintTxt.setTextColor(MUTED);
+            }
+        }
+
         if (rec) {
-            recordBtn.setText("■ STOP");
-            recordBtn.setTextColor(WHITE);
-            styleRounded(recordBtn, CORAL, dp(33), CORAL);
-            styleRounded(recorderCard, CARD, dp(16), CORAL);
             timerTxt.setText("● " + formatDuration(engine.getRecordingElapsedMs()));
-            timerTxt.setTextColor(CORAL);
-            recorderHintTxt.setText("Recording mono .m4a…");
-            recorderHintTxt.setTextColor(WHITE);
             levelMeter.setState(true, engine.getLiveLevel());
         } else {
-            recordBtn.setText("● REC");
-            recordBtn.setTextColor(INK);
-            styleRounded(recordBtn, EMERALD, dp(33), EMERALD);
-            styleRounded(recorderCard, CARD, dp(16), LINE);
-            timerTxt.setText("00:00");
-            timerTxt.setTextColor(WHITE);
-            recorderHintTxt.setText(engine.hasMicPermission()
-                    ? "Offline AAC · Tap to record"
-                    : "Mic permission needed");
-            recorderHintTxt.setTextColor(MUTED);
             levelMeter.setState(false, 0f);
         }
     }
@@ -419,10 +471,12 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
         LinearLayout sec = new LinearLayout(activity);
         sec.setOrientation(LinearLayout.VERTICAL);
 
-        // Quick-add preset chips (2 circular-safe rows)
+        // Quick-add preset chips (2 chips per row to prevent 40mm Wear OS truncation)
         sec.addView(makeSectionHeader("Quick Add"), fullWidthLp(dp(4)));
-        sec.addView(buildChipRow(PRESET_ROW_1), fullWidthLp(dp(5)));
-        sec.addView(buildChipRow(PRESET_ROW_2), fullWidthLp(dp(8)));
+        for (int i = 0; i < PRESET_ROWS.length; i++) {
+            int bottomMargin = (i == PRESET_ROWS.length - 1) ? dp(8) : dp(5);
+            sec.addView(buildChipRow(PRESET_ROWS[i]), fullWidthLp(bottomMargin));
+        }
 
         // Interactive EditText (supports Wear OS voice-to-text IME) + Add button
         LinearLayout inputRow = new LinearLayout(activity);
@@ -442,9 +496,29 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
         checklistInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_DONE
                     || actionId == EditorInfo.IME_ACTION_GO
-                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
-                    && event.getAction() == KeyEvent.ACTION_UP)) {
+                    || actionId == EditorInfo.IME_ACTION_SEND
+                    || actionId == EditorInfo.IME_ACTION_NEXT) {
                 submitChecklistInput();
+                return true;
+            }
+            if (actionId == EditorInfo.IME_NULL) {
+                if (event == null) {
+                    submitChecklistInput();
+                    return true;
+                }
+                if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        || event.getKeyCode() == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        submitChecklistInput();
+                    }
+                    return true;
+                }
+            }
+            if (event != null && (event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    || event.getKeyCode() == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    submitChecklistInput();
+                }
                 return true;
             }
             return false;
@@ -592,12 +666,19 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
         }
     }
 
-    private void hideKeyboard() {
-        if (checklistInput == null) return;
-        checklistInput.clearFocus();
-        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) {
-            imm.hideSoftInputFromWindow(checklistInput.getWindowToken(), 0);
+    /** Dismisses the Wear OS soft keyboard and restores rotary focus to the ScrollView. */
+    public void hideKeyboard() {
+        if (checklistInput != null) {
+            checklistInput.clearFocus();
+            try {
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null && checklistInput.getWindowToken() != null) {
+                    imm.hideSoftInputFromWindow(checklistInput.getWindowToken(), 0);
+                }
+            } catch (Exception ignored) {}
+        }
+        if (rootScroll != null) {
+            rootScroll.requestFocus();
         }
     }
 
@@ -680,6 +761,7 @@ public final class MemoPaneBuilder implements VoiceMemoEngine.Listener {
     }
 
     private void toast(String msg) {
+        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
         Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show();
     }
 

@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.os.Build;
@@ -22,9 +24,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Singleton offline wrist voice recorder, speaker playback engine, and checklist facade
  * for iWear Link.
  *
- * Records mono AAC {@code .m4a} clips (44.1 kHz, 96 kbps) into {@code filesDir/memos/} and
- * polls {@link MediaRecorder#getMaxAmplitude()} every 150 ms to drive a smooth AMOLED level meter
- * and elapsed timer on round Wear OS displays.
+ * <p>Records mono AAC audio to an isolated {@code <name>.m4a.part} staging file inside
+ * {@code filesDir/memos/} and atomically renames to {@code <name>.m4a} only after
+ * {@link MediaRecorder#stop()} succeeds with a valid clip duration (&ge; 500 ms) and size
+ * (&ge; 1024 bytes), preventing corrupt stub MP4 files and hiding unfinished clips from Safari.
  */
 public final class VoiceMemoEngine {
 
@@ -32,9 +35,12 @@ public final class VoiceMemoEngine {
         void onMemoStateChanged();
     }
 
-    public static final int AUDIO_SAMPLE_RATE_HZ = 44100;
-    public static final int AUDIO_BITRATE_BPS    = 96000;
-    public static final long METER_POLL_MS       = 150L;
+    public static final int AUDIO_SAMPLE_RATE_HZ     = 44100;
+    public static final int AUDIO_BITRATE_BPS        = 96000;
+    public static final long METER_POLL_MS           = 150L;
+    public static final String PART_SUFFIX           = ".part";
+    public static final long MIN_RECORDING_DURATION_MS = 500L;
+    public static final long MIN_RECORDING_SIZE_BYTES  = 1024L;
 
     private static volatile VoiceMemoEngine instance;
 
@@ -52,16 +58,21 @@ public final class VoiceMemoEngine {
     private final Context appCtx;
     private final File memosDir;
     private final MemoStore store;
+    private final AudioManager audioManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
 
     private MediaRecorder recorder;
-    private File activeFile;
+    private File activePartFile;
+    private File activeFinalFile;
     private String activeFilename;
     private long recordingStartElapsedMs = 0L;
     private long recordingStartedWallMs = 0L;
+    private boolean stopping = false;
 
     private MediaPlayer player;
+    private AudioFocusRequest recordFocusRequest;
+    private AudioFocusRequest playbackFocusRequest;
 
     // Live observable state
     public volatile boolean isRecording = false;
@@ -70,12 +81,20 @@ public final class VoiceMemoEngine {
     public volatile String playingMemoId = null;
     public volatile String lastError = "";
 
+    private final AudioManager.OnAudioFocusChangeListener playbackFocusListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS
+                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            stopPlayback();
+        }
+    };
+
     private final Runnable meterPollTask = new Runnable() {
         @Override
         public void run() {
             boolean active;
             synchronized (VoiceMemoEngine.this) {
-                if (!isRecording || recorder == null) {
+                if (!isRecording || recorder == null || stopping) {
                     return;
                 }
                 int amp = 0;
@@ -98,8 +117,22 @@ public final class VoiceMemoEngine {
     private VoiceMemoEngine(Context appCtx) {
         this.appCtx = appCtx;
         this.memosDir = new File(appCtx.getFilesDir(), "memos");
+        this.audioManager = (AudioManager) appCtx.getSystemService(Context.AUDIO_SERVICE);
         this.store = new MemoStore(memosDir);
+        cleanupOrphanPartFiles();
         this.store.load();
+    }
+
+    private void cleanupOrphanPartFiles() {
+        if (!memosDir.isDirectory()) return;
+        File[] files = memosDir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isFile() && f.getName().endsWith(PART_SUFFIX)) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
     }
 
     // ------------------------------------------------------------------ Accessors & Listeners
@@ -119,6 +152,20 @@ public final class VoiceMemoEngine {
 
     public boolean isRecording() {
         return isRecording;
+    }
+
+    /** Returns true while the microphone recorder is actively capturing audio. */
+    public boolean isRecordingActive() {
+        synchronized (this) {
+            return isRecording || recorder != null;
+        }
+    }
+
+    /** Gracefully stops and saves an active recording if one is running (e.g. from Activity.onStop). */
+    public void stopRecordingIfActive() {
+        if (isRecordingActive()) {
+            stopRecording();
+        }
     }
 
     public float getLiveLevel() {
@@ -175,10 +222,10 @@ public final class VoiceMemoEngine {
     // ------------------------------------------------------------------ Recording
 
     /**
-     * Starts recording a new mono AAC {@code .m4a} clip into {@code filesDir/memos/}.
+     * Starts recording a new mono AAC clip into {@code filesDir/memos/<name>.m4a.part}.
      *
      * @return {@code true} if recording started cleanly; {@code false} if permission is missing,
-     *         the recorder is busy, or the audio hardware refused capture (details in {@link #lastError}).
+     *         the recorder is busy/stopping, or the audio hardware refused capture.
      */
     public boolean startRecording() {
         if (!hasMicPermission()) {
@@ -189,11 +236,13 @@ public final class VoiceMemoEngine {
 
         boolean started = false;
         synchronized (this) {
-            if (isRecording || recorder != null) {
+            if (stopping) {
+                lastError = "Finishing previous recording…";
+            } else if (isRecording || recorder != null) {
                 lastError = "Recorder already active";
             } else {
                 // Stop speaker playback cleanly before opening the microphone
-                releasePlayerLocked();
+                releasePlayerLocked(false);
 
                 if (!memosDir.exists()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -202,7 +251,10 @@ public final class VoiceMemoEngine {
 
                 long nowWall = System.currentTimeMillis();
                 String filename = nextMemoFilename(nowWall);
-                File outFile = new File(memosDir, filename);
+                File finalFile = new File(memosDir, filename);
+                File partFile = new File(memosDir, filename + PART_SUFFIX);
+
+                requestRecordAudioFocus();
 
                 MediaRecorder rec = null;
                 try {
@@ -213,13 +265,14 @@ public final class VoiceMemoEngine {
                     rec.setAudioSamplingRate(AUDIO_SAMPLE_RATE_HZ);
                     rec.setAudioEncodingBitRate(AUDIO_BITRATE_BPS);
                     rec.setAudioChannels(1);
-                    rec.setOutputFile(outFile.getAbsolutePath());
+                    rec.setOutputFile(partFile.getAbsolutePath());
                     rec.setOnErrorListener((mr, what, extra) -> handleRecorderHardwareError(what, extra));
                     rec.prepare();
                     rec.start();
 
                     recorder = rec;
-                    activeFile = outFile;
+                    activePartFile = partFile;
+                    activeFinalFile = finalFile;
                     activeFilename = filename;
                     recordingStartElapsedMs = SystemClock.elapsedRealtime();
                     recordingStartedWallMs = nowWall;
@@ -230,11 +283,13 @@ public final class VoiceMemoEngine {
                     started = true;
                 } catch (SecurityException se) {
                     safeReleaseRecorder(rec);
-                    safeDeleteFile(outFile);
+                    safeDeleteFile(partFile);
+                    abandonRecordAudioFocus();
                     lastError = "Microphone permission required";
                 } catch (Exception e) {
                     safeReleaseRecorder(rec);
-                    safeDeleteFile(outFile);
+                    safeDeleteFile(partFile);
+                    abandonRecordAudioFocus();
                     lastError = "Mic busy or unavailable";
                 }
             }
@@ -249,33 +304,38 @@ public final class VoiceMemoEngine {
     }
 
     /**
-     * Stops an active recording, releases {@link MediaRecorder}, and indexes the resulting
-     * {@code .m4a} clip in {@link MemoStore}.
+     * Stops an active recording, serializes native {@link MediaRecorder} teardown with
+     * {@link #stopping}, atomically promotes valid clips from {@code .m4a.part} to {@code .m4a},
+     * and indexes them in {@link MemoStore}.
      *
      * @return the newly stored {@link MemoStore.VoiceMemoItem}, or {@code null} if not recording
-     *         or if the clip was too short / empty.
+     *         or if the clip was too short (&lt; 500 ms) or too small (&lt; 1024 bytes).
      */
     public MemoStore.VoiceMemoItem stopRecording() {
         mainHandler.removeCallbacks(meterPollTask);
 
         MediaRecorder rec;
-        File outFile;
+        File partFile;
+        File finalFile;
         String filename;
         long wallMs;
         long elapsedMs;
 
         synchronized (this) {
-            if (!isRecording && recorder == null) {
+            if (stopping || (!isRecording && recorder == null)) {
                 return null;
             }
+            stopping = true;
             rec = recorder;
-            outFile = activeFile;
+            partFile = activePartFile;
+            finalFile = activeFinalFile;
             filename = activeFilename;
             wallMs = recordingStartedWallMs;
             elapsedMs = Math.max(0L, SystemClock.elapsedRealtime() - recordingStartElapsedMs);
 
             recorder = null;
-            activeFile = null;
+            activePartFile = null;
+            activeFinalFile = null;
             activeFilename = null;
             isRecording = false;
             liveLevel = 0f;
@@ -283,26 +343,45 @@ public final class VoiceMemoEngine {
         }
 
         boolean stopOk = false;
-        if (rec != null) {
-            try {
-                rec.stop();
-                stopOk = true;
-            } catch (RuntimeException e) {
-                // Common on Android if Stop is tapped within ~250ms before first AAC frame writes
-                stopOk = false;
-            } finally {
-                safeReleaseRecorder(rec);
+        try {
+            if (rec != null) {
+                try {
+                    rec.stop();
+                    stopOk = true;
+                } catch (RuntimeException e) {
+                    // Common on Android if Stop is tapped before first AAC frame writes
+                    stopOk = false;
+                } finally {
+                    safeReleaseRecorder(rec);
+                }
+            }
+            abandonRecordAudioFocus();
+        } finally {
+            synchronized (this) {
+                stopping = false;
             }
         }
 
         MemoStore.VoiceMemoItem saved = null;
-        if (stopOk && outFile != null && outFile.isFile() && outFile.length() > 0L && filename != null) {
-            String title = defaultMemoTitle(wallMs);
-            saved = store.addVoiceMemo(filename, title, wallMs, elapsedMs, outFile.length());
-            lastError = "";
+        if (stopOk && partFile != null && finalFile != null && filename != null
+                && partFile.isFile()
+                && elapsedMs >= MIN_RECORDING_DURATION_MS
+                && partFile.length() >= MIN_RECORDING_SIZE_BYTES) {
+            boolean renamed = partFile.renameTo(finalFile);
+            if (renamed && finalFile.isFile() && finalFile.length() >= MIN_RECORDING_SIZE_BYTES) {
+                String title = defaultMemoTitle(wallMs);
+                saved = store.addVoiceMemo(filename, title, wallMs, elapsedMs, finalFile.length());
+                lastError = "";
+            } else {
+                safeDeleteFile(partFile);
+                safeDeleteFile(finalFile);
+                lastError = "Unable to save recording";
+            }
         } else {
-            safeDeleteFile(outFile);
-            lastError = stopOk ? "Empty recording discarded" : "Recording too short";
+            safeDeleteFile(partFile);
+            lastError = (!stopOk || elapsedMs < MIN_RECORDING_DURATION_MS)
+                    ? "Recording too short"
+                    : "Empty recording discarded";
         }
 
         notifyListeners();
@@ -312,42 +391,56 @@ public final class VoiceMemoEngine {
     private void handleRecorderHardwareError(int what, int extra) {
         mainHandler.removeCallbacks(meterPollTask);
         MediaRecorder rec;
-        File outFile;
+        File partFile;
         synchronized (this) {
+            if (stopping || (!isRecording && recorder == null)) {
+                return;
+            }
+            stopping = true;
             rec = recorder;
-            outFile = activeFile;
+            partFile = activePartFile;
             recorder = null;
-            activeFile = null;
+            activePartFile = null;
+            activeFinalFile = null;
             activeFilename = null;
             isRecording = false;
             liveLevel = 0f;
             recordingElapsedMs = 0L;
             lastError = "Recorder interrupted (" + what + ")";
         }
-        safeReleaseRecorder(rec);
-        safeDeleteFile(outFile);
+        try {
+            safeReleaseRecorder(rec);
+            safeDeleteFile(partFile);
+            abandonRecordAudioFocus();
+        } finally {
+            synchronized (this) {
+                stopping = false;
+            }
+        }
         notifyListeners();
     }
 
     // ------------------------------------------------------------------ Playback
 
     /**
-     * Plays a stored voice memo on the watch speaker via {@link MediaPlayer}.
+     * Plays a stored voice memo on the watch speaker via non-blocking {@link MediaPlayer#prepareAsync()}.
      */
     public boolean playMemo(String id) {
         if (id == null || id.isEmpty()) return false;
 
         boolean started = false;
         synchronized (this) {
-            if (isRecording) {
+            if (isRecording || stopping) {
                 lastError = "Stop recording before playback";
             } else {
-                releasePlayerLocked();
+                releasePlayerLocked(false);
 
                 MemoStore.VoiceMemoItem item = store.findVoiceMemo(id);
                 File audioFile = (item != null) ? store.getMemoFile(item.filename) : null;
                 if (item == null || audioFile == null || !audioFile.isFile()) {
                     lastError = "Audio clip not found";
+                } else if (!requestPlaybackAudioFocus()) {
+                    lastError = "Audio focus unavailable";
                 } else {
                     MediaPlayer mp = null;
                     try {
@@ -358,33 +451,60 @@ public final class VoiceMemoEngine {
                                 .build());
                         mp.setDataSource(audioFile.getAbsolutePath());
                         final MediaPlayer boundMp = mp;
-                        mp.setOnCompletionListener(completed -> {
+                        mp.setOnPreparedListener(prepared -> {
+                            boolean notify = false;
                             synchronized (VoiceMemoEngine.this) {
                                 if (player == boundMp) {
-                                    releasePlayerLocked();
+                                    try {
+                                        prepared.start();
+                                        notify = true;
+                                    } catch (RuntimeException e) {
+                                        releasePlayerLocked(true);
+                                        lastError = "Unable to play clip";
+                                        notify = true;
+                                    }
                                 }
                             }
-                            notifyListeners();
+                            if (notify) {
+                                notifyListeners();
+                            }
+                        });
+                        mp.setOnCompletionListener(completed -> {
+                            boolean notify = false;
+                            synchronized (VoiceMemoEngine.this) {
+                                if (player == boundMp) {
+                                    releasePlayerLocked(false);
+                                    notify = true;
+                                }
+                            }
+                            if (notify) {
+                                notifyListeners();
+                            }
                         });
                         mp.setOnErrorListener((errMp, what, extra) -> {
+                            boolean notify = false;
                             synchronized (VoiceMemoEngine.this) {
                                 if (player == boundMp) {
-                                    releasePlayerLocked();
+                                    releasePlayerLocked(true);
+                                    lastError = "Playback error (" + what + ")";
+                                    notify = true;
                                 }
-                                lastError = "Playback error (" + what + ")";
                             }
-                            notifyListeners();
+                            if (notify) {
+                                notifyListeners();
+                            }
                             return true;
                         });
-                        mp.prepare();
-                        mp.start();
                         player = mp;
                         playingMemoId = item.id;
                         lastError = "";
+                        mp.prepareAsync();
                         started = true;
                     } catch (Exception e) {
-                        safeReleasePlayer(mp);
+                        player = null;
                         playingMemoId = null;
+                        abandonPlaybackAudioFocus();
+                        safeReleasePlayer(mp, true);
                         lastError = "Unable to play clip";
                     }
                 }
@@ -396,13 +516,13 @@ public final class VoiceMemoEngine {
     }
 
     /**
-     * Stops active watch speaker playback and releases {@link MediaPlayer}.
+     * Stops active watch speaker playback, releases {@link MediaPlayer}, and abandons audio focus.
      */
     public void stopPlayback() {
         boolean changed;
         synchronized (this) {
             changed = (player != null || playingMemoId != null);
-            releasePlayerLocked();
+            releasePlayerLocked(false);
         }
         if (changed) {
             notifyListeners();
@@ -414,10 +534,76 @@ public final class VoiceMemoEngine {
      */
     public void stopAll() {
         mainHandler.removeCallbacks(meterPollTask);
-        if (isRecording || recorder != null) {
+        if (isRecordingActive()) {
             stopRecording();
         }
         stopPlayback();
+    }
+
+    // ------------------------------------------------------------------ Audio Focus
+
+    private void requestRecordAudioFocus() {
+        abandonRecordAudioFocus();
+        if (audioManager == null) return;
+        try {
+            AudioFocusRequest req = new AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build())
+                    .build();
+            int res = audioManager.requestAudioFocus(req);
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                recordFocusRequest = req;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonRecordAudioFocus() {
+        AudioFocusRequest req = recordFocusRequest;
+        recordFocusRequest = null;
+        if (req != null && audioManager != null) {
+            try {
+                audioManager.abandonAudioFocusRequest(req);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private boolean requestPlaybackAudioFocus() {
+        abandonPlaybackAudioFocus();
+        if (audioManager == null) return true;
+        try {
+            AudioFocusRequest req = new AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build())
+                    .setOnAudioFocusChangeListener(playbackFocusListener, mainHandler)
+                    .build();
+            int res = audioManager.requestAudioFocus(req);
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                playbackFocusRequest = req;
+                return true;
+            }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private void abandonPlaybackAudioFocus() {
+        AudioFocusRequest req = playbackFocusRequest;
+        playbackFocusRequest = null;
+        if (req != null && audioManager != null) {
+            try {
+                audioManager.abandonAudioFocusRequest(req);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     // ------------------------------------------------------------------ Store Facade
@@ -490,27 +676,33 @@ public final class VoiceMemoEngine {
     private String nextMemoFilename(long wallMs) {
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date(wallMs));
         String candidate = "memo_" + stamp + ".m4a";
-        if (!new File(memosDir, candidate).exists()) {
+        if (!memoFileExists(candidate)) {
             return candidate;
         }
         for (int n = 2; n < 100; n++) {
             String alt = "memo_" + stamp + "_" + n + ".m4a";
-            if (!new File(memosDir, alt).exists()) {
+            if (!memoFileExists(alt)) {
                 return alt;
             }
         }
         return "memo_" + stamp + "_" + (System.nanoTime() & 0xFFFFL) + ".m4a";
     }
 
+    private boolean memoFileExists(String filename) {
+        return new File(memosDir, filename).exists()
+                || new File(memosDir, filename + PART_SUFFIX).exists();
+    }
+
     private static String defaultMemoTitle(long wallMs) {
         return "Voice Memo " + new SimpleDateFormat("HH:mm", Locale.US).format(new Date(wallMs));
     }
 
-    private void releasePlayerLocked() {
+    private void releasePlayerLocked(boolean inErrorState) {
         MediaPlayer mp = player;
         player = null;
         playingMemoId = null;
-        safeReleasePlayer(mp);
+        abandonPlaybackAudioFocus();
+        safeReleasePlayer(mp, inErrorState);
     }
 
     private static void safeReleaseRecorder(MediaRecorder rec) {
@@ -519,11 +711,13 @@ public final class VoiceMemoEngine {
         try { rec.release(); } catch (RuntimeException ignored) {}
     }
 
-    private static void safeReleasePlayer(MediaPlayer mp) {
+    private static void safeReleasePlayer(MediaPlayer mp, boolean inErrorState) {
         if (mp == null) return;
-        try {
-            if (mp.isPlaying()) mp.stop();
-        } catch (RuntimeException ignored) {}
+        if (!inErrorState) {
+            try {
+                if (mp.isPlaying()) mp.stop();
+            } catch (RuntimeException ignored) {}
+        }
         try { mp.reset(); } catch (RuntimeException ignored) {}
         try { mp.release(); } catch (RuntimeException ignored) {}
     }

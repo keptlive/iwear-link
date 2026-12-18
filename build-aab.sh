@@ -70,7 +70,7 @@ PYEOF
 
 # 4. Build Android App Bundle (.aab) via Google bundletool
 mkdir -p build
-OUT="build/iwear-link-pro-2.0.0-release.aab"
+OUT="build/iwear-link-pro-2.1.0-release.aab"
 rm -f "$OUT"
 java -jar "$BUNDLETOOL_JAR" build-bundle \
     --modules="$B/base.zip" \

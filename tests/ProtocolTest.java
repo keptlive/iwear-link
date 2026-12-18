@@ -141,6 +141,87 @@ public final class ProtocolTest {
         bf.setQuietHours(true, 22, 7, false);
         check(bf.evaluate(ev, "com.apple.mobilephone", 23) == BridgeFilter.Decision.SILENT_LOG_ONLY, "call silenced when allowCalls=false");
 
+        // 8. Regression: BridgeFilter EVENT_MODIFIED -> SILENT_LOG_ONLY (Maps/Live Activities/Mail updates never buzz)
+        bf.setQuietHours(false, 22, 7, true);
+        AncsProtocol.NotificationEvent modAlert = new AncsProtocol.NotificationEvent(
+                AncsProtocol.EVENT_MODIFIED, AncsProtocol.FLAG_IMPORTANT, AncsProtocol.CAT_LOCATION, 1, 200L);
+        AncsProtocol.NotificationEvent modCall = new AncsProtocol.NotificationEvent(
+                AncsProtocol.EVENT_MODIFIED, AncsProtocol.FLAG_IMPORTANT, AncsProtocol.CAT_INCOMING_CALL, 1, 201L);
+        check(bf.evaluate(modAlert, "com.apple.Maps", 14) == BridgeFilter.Decision.SILENT_LOG_ONLY,
+                "EVENT_MODIFIED alert is SILENT_LOG_ONLY");
+        check(bf.evaluate(modCall, "com.apple.mobilephone", 14) == BridgeFilter.Decision.SILENT_LOG_ONLY,
+                "EVENT_MODIFIED call does not re-pop full-screen ring");
+        check(bf.evaluate(modAlert, "com.burbn.instagram", 14) == BridgeFilter.Decision.MUTED_DROP,
+                "EVENT_MODIFIED from muted app is still MUTED_DROP");
+
+        // 9. Regression: DataSourceAssembler stray-chunk resilience & oversized-tuple fail-fast
+        asm.expectNotificationAttrs(7);
+        check(asm.feed(new byte[]{0x05, 0x11, 0x22, 0x33}) == null, "stray wrong-cmd chunk returns null");
+        check(asm.isExpecting(), "stray wrong-cmd chunk preserves expectedCmd/expectedAttrCount");
+        AncsProtocol.DataSourceAssembler.CompletedResponse recovered = null;
+        for (int pos = 0; pos < wire.length; pos += 11) {
+            byte[] chunk = Arrays.copyOfRange(wire, pos, Math.min(wire.length, pos + 11));
+            recovered = asm.feed(chunk);
+        }
+        check(recovered != null && recovered.uid == 0x12345678L, "valid response succeeds right after stray chunk");
+        check("Mom".equals(recovered.attributes.get(AncsProtocol.ATTR_TITLE)), "recovered title intact");
+
+        // Oversized tuple length (> MAX_REASSEMBLY_BYTES) fails fast without wiping expectation
+        asm.expectNotificationAttrs(1);
+        byte[] corruptTuple = new byte[]{
+                AncsProtocol.CMD_GET_NOTIFICATION_ATTRS,
+                0x01, 0x00, 0x00, 0x00,      // uid = 1
+                AncsProtocol.ATTR_TITLE,     // attrId
+                (byte) 0xFF, (byte) 0xFF,    // len = 65535 > MAX_REASSEMBLY_BYTES
+                'x', 'y'
+        };
+        check(asm.feed(corruptTuple) == null, "oversized tuple length fails fast");
+        check(asm.isExpecting(), "oversized tuple discards corrupt buffer while keeping expectation");
+        ByteArrayOutputStream validSingle = new ByteArrayOutputStream();
+        validSingle.write(AncsProtocol.CMD_GET_NOTIFICATION_ATTRS);
+        validSingle.write(new byte[]{0x09, 0x00, 0x00, 0x00});
+        validSingle.write(buildTuple(AncsProtocol.ATTR_TITLE, "Recovered"));
+        AncsProtocol.DataSourceAssembler.CompletedResponse afterOverflow = asm.feed(validSingle.toByteArray());
+        check(afterOverflow != null && afterOverflow.uid == 9L
+                && "Recovered".equals(afterOverflow.attributes.get(AncsProtocol.ATTR_TITLE)),
+                "fresh valid response parses cleanly after oversized-tuple fail-fast");
+
+        // 10. Regression: AmsProtocol empty-string reset & NaN/Infinity rejection
+        AmsProtocol.MediaState ams = new AmsProtocol.MediaState();
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_PLAYBACK_INFO, "1,1.5,42.5");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_VOLUME, "0.75");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_TRACK, AmsProtocol.TRACK_ATTR_DURATION, "240.0");
+        check(ams.isPlaying() && ams.playbackRate == 1.5f && ams.elapsedSec == 42.5f, "AMS initial playback state");
+        check(Math.abs(ams.volume01 - 0.75f) < 0.001f && ams.durationSec == 240.0f, "AMS initial vol & duration");
+
+        // NaN / Infinity / -Infinity must be rejected cleanly without corrupting finite fields
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_VOLUME, "NaN");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_VOLUME, "Infinity");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_VOLUME, "-Infinity");
+        check(Float.isFinite(ams.volume01) && Math.abs(ams.volume01 - 0.75f) < 0.001f, "AMS volume rejects NaN/Inf");
+
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_PLAYBACK_INFO, "1,NaN,Infinity");
+        check(Float.isFinite(ams.playbackRate) && ams.playbackRate == 1.5f, "AMS playbackRate rejects NaN");
+        check(Float.isFinite(ams.elapsedSec) && ams.elapsedSec == 42.5f, "AMS elapsedSec rejects Infinity");
+
+        ams.applyAttributeValue(AmsProtocol.ENTITY_TRACK, AmsProtocol.TRACK_ATTR_DURATION, "NaN");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_TRACK, AmsProtocol.TRACK_ATTR_DURATION, "Infinity");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_TRACK, AmsProtocol.TRACK_ATTR_DURATION, "-Infinity");
+        check(Float.isFinite(ams.durationSec) && ams.durationSec == 240.0f, "AMS duration rejects NaN/Inf");
+
+        // Empty string "" resets stale playbackState/playbackRate/elapsedSec & durationSec
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_PLAYBACK_INFO, "");
+        check(ams.playbackState == AmsProtocol.STATE_PAUSED && !ams.isPlaying(), "empty playbackInfo resets state to PAUSED");
+        check(ams.playbackRate == 0f && ams.elapsedSec == 0f, "empty playbackInfo resets rate & elapsedSec");
+
+        ams.applyAttributeValue(AmsProtocol.ENTITY_TRACK, AmsProtocol.TRACK_ATTR_DURATION, "");
+        check(ams.durationSec == 0f, "empty duration resets durationSec to 0");
+
+        // Negative elapsed/duration clamp to 0
+        ams.applyAttributeValue(AmsProtocol.ENTITY_PLAYER, AmsProtocol.PLAYER_ATTR_PLAYBACK_INFO, "1,1.0,-5.0");
+        ams.applyAttributeValue(AmsProtocol.ENTITY_TRACK, AmsProtocol.TRACK_ATTR_DURATION, "-12.0");
+        check(ams.elapsedSec == 0f && ams.durationSec == 0f, "negative elapsed/duration clamp to 0");
+
         System.out.println("IWEAR_PROTOCOL_VERIFIED checks=" + checks);
     }
 

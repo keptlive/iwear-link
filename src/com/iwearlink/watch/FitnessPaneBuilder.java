@@ -6,6 +6,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -46,13 +47,18 @@ public final class FitnessPaneBuilder {
 
     private final Activity activity;
     private final Runnable onRequestFitnessPerms;
+    private final Runnable onOpenFullScreenQr;
     private final FitnessTrackerEngine engine;
     private final LocalWifiPortalServer portal;
 
+    private volatile boolean destroyed = false;
+    private boolean listenersAttached = false;
     private int selectedTypeIdx = 0;
     private boolean permPromptedOnce = false;
     private String renderedQrUrl = null;
     private int renderedWorkoutSignature = -1;
+    private FitnessTrackerEngine.SessionState lastStyledState = null;
+    private int lastStyledPortalMode = -1;
 
     // Live UI widgets
     private Button typeChipBtn;
@@ -80,18 +86,39 @@ public final class FitnessPaneBuilder {
     private final LocalWifiPortalServer.Listener portalListener;
 
     public FitnessPaneBuilder(Activity activity, Runnable onRequestFitnessPerms) {
+        this(activity, onRequestFitnessPerms, null);
+    }
+
+    public FitnessPaneBuilder(Activity activity, Runnable onRequestFitnessPerms,
+                              Runnable onOpenFullScreenQr) {
         this.activity = activity;
         this.onRequestFitnessPerms = onRequestFitnessPerms;
+        this.onOpenFullScreenQr = onOpenFullScreenQr;
         this.engine = FitnessTrackerEngine.get(activity);
         this.portal = LocalWifiPortalServer.get(activity);
-        this.fitnessListener = () -> this.activity.runOnUiThread(this::refresh);
-        this.portalListener = () -> this.activity.runOnUiThread(this::refresh);
+        this.fitnessListener = () -> {
+            if (isActivityGone()) return;
+            this.activity.runOnUiThread(() -> {
+                if (!isActivityGone()) refresh();
+            });
+        };
+        this.portalListener = () -> {
+            if (isActivityGone()) return;
+            this.activity.runOnUiThread(() -> {
+                if (!isActivityGone()) refresh();
+            });
+        };
     }
 
     /** Builds the scrollable round-safe Wear OS Fitness & Wi-Fi QR Export pane. */
     public View build() {
-        engine.addListener(fitnessListener);
-        portal.addListener(portalListener);
+        destroyed = false;
+        lastStyledState = null;
+        lastStyledPortalMode = -1;
+        renderedQrUrl = null;
+        renderedWorkoutSignature = -1;
+        syncSelectedTypeFromEngine();
+        attachListeners();
 
         ScrollView sv = new ScrollView(activity);
         sv.setVerticalScrollBarEnabled(false);
@@ -199,19 +226,24 @@ public final class FitnessPaneBuilder {
 
     /** Refreshes live telemetry, button states, Wi-Fi QR card, and recent workouts list. */
     public void refresh() {
-        if (timerTxt == null) return;
+        if (isActivityGone() || timerTxt == null) return;
+
+        syncSelectedTypeFromEngine();
 
         FitnessTrackerEngine.SessionState st = engine.getSessionState();
         boolean isIdle = (st == FitnessTrackerEngine.SessionState.IDLE);
         boolean isRecording = (st == FitnessTrackerEngine.SessionState.RECORDING);
         boolean isPaused = (st == FitnessTrackerEngine.SessionState.PAUSED);
+        boolean stateChanged = (st != lastStyledState);
 
         // Sync active type label
         String activeType = isIdle ? FitnessTrackerEngine.WORKOUT_TYPES[selectedTypeIdx] : engine.getActiveType();
         typeChipBtn.setText(isIdle ? (activeType + " ▾") : activeType);
         typeChipBtn.setEnabled(isIdle);
-        styleRounded(activity, typeChipBtn, isIdle ? C_CARD_HI : C_CARD, dp(activity, 12),
-                isRecording ? C_EMERALD : C_LINE);
+        if (stateChanged) {
+            styleRounded(activity, typeChipBtn, isIdle ? C_CARD_HI : C_CARD, dp(activity, 12),
+                    isRecording ? C_EMERALD : C_LINE);
+        }
 
         String badge = engine.getModeBadgeText();
         modeBadgeTxt.setText(badge);
@@ -236,31 +268,56 @@ public final class FitnessPaneBuilder {
         stepsValTxt.setText(String.format(Locale.US, "%,d", steps));
         distValTxt.setText(String.format(Locale.US, "%.2f", distM / 1000.0));
 
-        // Control visibility
-        startBtn.setVisibility(isIdle ? View.VISIBLE : View.GONE);
-        pauseResumeBtn.setVisibility(isIdle ? View.GONE : View.VISIBLE);
-        finishBtn.setVisibility(isIdle ? View.GONE : View.VISIBLE);
-        discardBtn.setVisibility(isPaused ? View.VISIBLE : View.GONE);
+        // Control visibility & cached rounded backgrounds (avoid 1Hz GradientDrawable churn)
+        if (stateChanged) {
+            startBtn.setVisibility(isIdle ? View.VISIBLE : View.GONE);
+            pauseResumeBtn.setVisibility(isIdle ? View.GONE : View.VISIBLE);
+            finishBtn.setVisibility(isIdle ? View.GONE : View.VISIBLE);
+            discardBtn.setVisibility(isPaused ? View.VISIBLE : View.GONE);
 
-        if (isRecording) {
-            pauseResumeBtn.setText("Pause");
-            styleRounded(activity, pauseResumeBtn, C_AMBER, dp(activity, 16), C_AMBER);
-        } else if (isPaused) {
-            pauseResumeBtn.setText("Resume");
-            styleRounded(activity, pauseResumeBtn, C_EMERALD, dp(activity, 16), C_EMERALD);
+            if (isRecording) {
+                pauseResumeBtn.setText("Pause");
+                styleRounded(activity, pauseResumeBtn, C_AMBER, dp(activity, 16), C_AMBER);
+            } else if (isPaused) {
+                pauseResumeBtn.setText("Resume");
+                styleRounded(activity, pauseResumeBtn, C_EMERALD, dp(activity, 16), C_EMERALD);
+            }
+            lastStyledState = st;
         }
 
-        boolean needsPerm = !engine.hasBodySensorsPermission() || !engine.hasLocationPermission();
+        boolean needsPerm = hasMissingFitnessPerms();
         permHintBtn.setVisibility((isIdle && needsPerm) ? View.VISIBLE : View.GONE);
 
         // Local Wi-Fi QR Portal state
         boolean portalUp = portal.isRunning();
         String url = portalUp ? portal.getShareUrl() : null;
-        if (portalUp && url != null) {
-            wifiShareToggleBtn.setText("Stop Wi-Fi Share");
-            wifiShareToggleBtn.setTextColor(C_WHITE);
-            styleRounded(activity, wifiShareToggleBtn, C_CORAL, dp(activity, 16), C_CORAL);
-
+        if (onOpenFullScreenQr != null) {
+            int portalMode = portalUp ? 2 : 0;
+            if (portalMode != lastStyledPortalMode) {
+                if (portalUp) {
+                    wifiShareToggleBtn.setText("Show Wi-Fi QR (Active)");
+                    wifiShareToggleBtn.setTextColor(C_INK);
+                    styleRounded(activity, wifiShareToggleBtn, C_EMERALD, dp(activity, 16), C_EMERALD);
+                } else {
+                    wifiShareToggleBtn.setText("Export to iPhone (Wi-Fi QR)");
+                    wifiShareToggleBtn.setTextColor(C_INK);
+                    styleRounded(activity, wifiShareToggleBtn, C_CYAN, dp(activity, 16), C_CYAN);
+                }
+                lastStyledPortalMode = portalMode;
+            }
+            if (renderedQrUrl != null) {
+                qrSlot.removeAllViews();
+                renderedQrUrl = null;
+            }
+            qrSlot.setVisibility(View.GONE);
+        } else if (portalUp && url != null) {
+            int portalMode = 1;
+            if (portalMode != lastStyledPortalMode) {
+                wifiShareToggleBtn.setText("Stop Wi-Fi Share");
+                wifiShareToggleBtn.setTextColor(C_WHITE);
+                styleRounded(activity, wifiShareToggleBtn, C_CORAL, dp(activity, 16), C_CORAL);
+                lastStyledPortalMode = portalMode;
+            }
             if (!url.equals(renderedQrUrl)) {
                 qrSlot.removeAllViews();
                 qrSlot.addView(buildQrCard(
@@ -276,9 +333,13 @@ public final class FitnessPaneBuilder {
             }
             qrSlot.setVisibility(View.VISIBLE);
         } else {
-            wifiShareToggleBtn.setText("Export to iPhone (Wi-Fi QR)");
-            wifiShareToggleBtn.setTextColor(C_INK);
-            styleRounded(activity, wifiShareToggleBtn, C_CYAN, dp(activity, 16), C_CYAN);
+            int portalMode = 0;
+            if (portalMode != lastStyledPortalMode) {
+                wifiShareToggleBtn.setText("Export to iPhone (Wi-Fi QR)");
+                wifiShareToggleBtn.setTextColor(C_INK);
+                styleRounded(activity, wifiShareToggleBtn, C_CYAN, dp(activity, 16), C_CYAN);
+                lastStyledPortalMode = portalMode;
+            }
             if (renderedQrUrl != null) {
                 qrSlot.removeAllViews();
                 renderedQrUrl = null;
@@ -296,10 +357,57 @@ public final class FitnessPaneBuilder {
         }
     }
 
-    /** Detaches listeners when the hosting Activity is destroyed. */
+    /** Re-attaches live listeners and refreshes UI when the hosting Activity resumes. */
+    public void onResume() {
+        if (isActivityGone()) return;
+        attachListeners();
+        refresh();
+    }
+
+    /** Detaches live listeners while the hosting Activity is paused to save battery & UI wakeups. */
+    public void onPause() {
+        detachListeners();
+    }
+
+    /** Detaches listeners permanently when the hosting Activity is destroyed. */
     public void onDestroy() {
+        destroyed = true;
+        detachListeners();
+    }
+
+    private void attachListeners() {
+        if (destroyed || listenersAttached) return;
+        engine.addListener(fitnessListener);
+        portal.addListener(portalListener);
+        listenersAttached = true;
+    }
+
+    private void detachListeners() {
+        if (!listenersAttached) return;
         engine.removeListener(fitnessListener);
         portal.removeListener(portalListener);
+        listenersAttached = false;
+    }
+
+    private boolean isActivityGone() {
+        return destroyed || activity == null || activity.isFinishing() || activity.isDestroyed();
+    }
+
+    private void syncSelectedTypeFromEngine() {
+        String engType = engine.getActiveType();
+        if (engType == null) return;
+        for (int i = 0; i < FitnessTrackerEngine.WORKOUT_TYPES.length; i++) {
+            if (FitnessTrackerEngine.WORKOUT_TYPES[i].equalsIgnoreCase(engType)) {
+                selectedTypeIdx = i;
+                return;
+            }
+        }
+    }
+
+    private boolean hasMissingFitnessPerms() {
+        return !engine.hasBodySensorsPermission()
+                || !engine.hasActivityRecognitionPermission()
+                || !engine.hasLocationPermission();
     }
 
     // ------------------------------------------------------------------ Static Reusable QR Helpers
@@ -312,7 +420,7 @@ public final class FitnessPaneBuilder {
         if (qr == null) throw new IllegalArgumentException("QrMatrix must not be null");
         final int quiet = 4;
         int totalModules = qr.size + quiet * 2;
-        int scale = Math.max(2, targetSizePx / totalModules);
+        int scale = Math.max(1, targetSizePx / totalModules);
         int dim = totalModules * scale;
 
         int[] pixels = new int[dim * dim];
@@ -359,8 +467,11 @@ public final class FitnessPaneBuilder {
         if (url != null && !url.isEmpty()) {
             try {
                 QrMatrix qr = QrMatrix.encode(url);
-                int qrPx = dp(activity, 144);
-                Bitmap bmp = renderQrBitmap(qr, qrPx);
+                DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                int minDim = Math.min(dm.widthPixels, dm.heightPixels);
+                int qrOuterPx = Math.min(dp(activity, 134), Math.round(minDim * 0.56f));
+                int qrInnerPx = Math.max(dp(activity, 64), qrOuterPx - dp(activity, 8));
+                Bitmap bmp = renderQrBitmap(qr, qrInnerPx);
 
                 BitmapDrawable bd = new BitmapDrawable(activity.getResources(), bmp);
                 bd.setFilterBitmap(false);
@@ -368,11 +479,11 @@ public final class FitnessPaneBuilder {
 
                 ImageView iv = new ImageView(activity);
                 iv.setImageDrawable(bd);
-                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                iv.setScaleType(ImageView.ScaleType.CENTER);
                 iv.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
                 styleRounded(activity, iv, 0xFFFFFFFF, dp(activity, 10), 0xFFFFFFFF);
 
-                LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(qrPx, qrPx);
+                LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(qrOuterPx, qrOuterPx);
                 qrLp.setMargins(0, dp(activity, 2), 0, dp(activity, 6));
                 card.addView(iv, qrLp);
             } catch (IllegalArgumentException err) {
@@ -574,10 +685,10 @@ public final class FitnessPaneBuilder {
     }
 
     private void handleStartClicked() {
-        if (!engine.hasBodySensorsPermission() && !permPromptedOnce && onRequestFitnessPerms != null) {
+        if (hasMissingFitnessPerms() && !permPromptedOnce && onRequestFitnessPerms != null) {
             permPromptedOnce = true;
             onRequestFitnessPerms.run();
-            toast("Grant Sensors/GPS, or tap Start again for indoor mode");
+            toast("Grant Sensors, Activity & GPS, or tap Start again");
             return;
         }
         String type = FitnessTrackerEngine.WORKOUT_TYPES[selectedTypeIdx];
@@ -587,6 +698,10 @@ public final class FitnessPaneBuilder {
     }
 
     private void toggleWifiPortal() {
+        if (onOpenFullScreenQr != null) {
+            onOpenFullScreenQr.run();
+            return;
+        }
         if (portal.isRunning()) {
             portal.stopPortal();
             toast("Wi-Fi Share stopped");

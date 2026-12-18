@@ -1,3 +1,4 @@
+import com.iwearlink.watch.CameraShutterEngine;
 import com.iwearlink.watch.HidDescriptor;
 
 import java.util.Arrays;
@@ -5,11 +6,15 @@ import java.util.Arrays;
 /**
  * Host JVM unit tests for Module 2 (Bluetooth HID Camera Shutter & Presentation Clicker):
  * composite HID Report Descriptor bytes, structural validator, Report IDs 1 & 2,
- * Consumer Control & Keyboard input frames, and timer/burst bounds.
+ * Consumer Control & Keyboard input frames, timer/burst bounds, and Classic vs BLE-only
+ * device type classification.
  *
  * Run:
- *   javac -d /tmp/sub2-test src/com/iwearlink/watch/HidDescriptor.java tests/HidShutterTest.java
- *   java -cp /tmp/sub2-test HidShutterTest
+ *   javac -cp /root/android-sdk/android-35/android.jar -d /tmp/fix2-check \
+ *     src/com/iwearlink/watch/HidDescriptor.java \
+ *     src/com/iwearlink/watch/CameraShutterEngine.java \
+ *     tests/HidShutterTest.java
+ *   java -cp /tmp/fix2-check:/root/android-sdk/android-35/android.jar HidShutterTest
  */
 public final class HidShutterTest {
 
@@ -168,6 +173,23 @@ public final class HidShutterTest {
                         && HidDescriptor.totalSequenceDurationMs(5, 3) == 6100L
                         && HidDescriptor.totalSequenceDurationMs(10, 5) == 12200L,
                 "Total timer+burst sequence durations computed accurately");
+
+        // 7. Regression tests: Classic/Dual vs BLE-only (DEVICE_TYPE_LE = 2) HID capability check
+        check(CameraShutterEngine.isHidCapableDeviceType(0 /* DEVICE_TYPE_UNKNOWN */),
+                "DEVICE_TYPE_UNKNOWN (0) permitted for HID connect");
+        check(CameraShutterEngine.isHidCapableDeviceType(1 /* DEVICE_TYPE_CLASSIC */),
+                "DEVICE_TYPE_CLASSIC (1) permitted for HID connect");
+        check(!CameraShutterEngine.isHidCapableDeviceType(2 /* DEVICE_TYPE_LE */),
+                "DEVICE_TYPE_LE (2) strictly rejected for Classic HID connect");
+        check(CameraShutterEngine.isHidCapableDeviceType(3 /* DEVICE_TYPE_DUAL */),
+                "DEVICE_TYPE_DUAL (3) permitted for HID connect");
+        check(!CameraShutterEngine.isHidCapableDeviceType(-1)
+                        && !CameraShutterEngine.isHidCapableDeviceType(4)
+                        && !CameraShutterEngine.isHidCapableDeviceType(99),
+                "Unknown out-of-range deviceType values rejected");
+        check("BLE-only bond — tap Make Discoverable & pair in iPhone BT"
+                        .equals(CameraShutterEngine.STATUS_BLE_ONLY_REFUSED),
+                "BLE-only refusal status guidance string matches spec");
 
         System.out.println("IWEAR_HID_SHUTTER_VERIFIED checks=" + checks);
     }

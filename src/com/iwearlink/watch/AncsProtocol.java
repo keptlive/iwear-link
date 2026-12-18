@@ -320,6 +320,8 @@ public final class AncsProtocol {
             }
         }
 
+        private static final Map<Integer, String> TUPLE_OVERFLOW = Collections.emptyMap();
+
         private final ByteArrayOutputStream buf = new ByteArrayOutputStream(256);
         private int expectedCmd = -1;
         private int expectedAttrCount = 0;
@@ -350,7 +352,7 @@ public final class AncsProtocol {
         public CompletedResponse feed(byte[] chunk) {
             if (expectedCmd < 0 || chunk == null || chunk.length == 0) return null;
             if (buf.size() + chunk.length > MAX_REASSEMBLY_BYTES) {
-                reset();
+                buf.reset();
                 return null;
             }
             buf.write(chunk, 0, chunk.length);
@@ -358,7 +360,8 @@ public final class AncsProtocol {
             if (all.length < 1) return null;
             int cmd = all[0] & 0xFF;
             if (cmd != expectedCmd) {
-                reset();
+                // Stray/delayed chunk from a prior response: discard buffer ONLY, keep expecting real response.
+                buf.reset();
                 return null;
             }
             if (cmd == CMD_GET_NOTIFICATION_ATTRS) {
@@ -368,6 +371,10 @@ public final class AncsProtocol {
                         | ((all[3] & 0xFFL) << 16)
                         | ((all[4] & 0xFFL) << 24);
                 Map<Integer, String> attrs = tryParseTuples(all, 5, expectedAttrCount);
+                if (attrs == TUPLE_OVERFLOW) {
+                    buf.reset();
+                    return null;
+                }
                 if (attrs == null) return null;
                 reset();
                 return new CompletedResponse(cmd, uid, "", attrs);
@@ -379,6 +386,10 @@ public final class AncsProtocol {
                 if (nul < 0) return null;
                 String appId = new String(all, 1, nul - 1, StandardCharsets.UTF_8);
                 Map<Integer, String> attrs = tryParseTuples(all, nul + 1, expectedAttrCount);
+                if (attrs == TUPLE_OVERFLOW) {
+                    buf.reset();
+                    return null;
+                }
                 if (attrs == null) return null;
                 reset();
                 return new CompletedResponse(cmd, 0L, appId, attrs);
@@ -395,6 +406,9 @@ public final class AncsProtocol {
                 int attrId = data[pos] & 0xFF;
                 int len = (data[pos + 1] & 0xFF) | ((data[pos + 2] & 0xFF) << 8);
                 pos += 3;
+                if (len > MAX_REASSEMBLY_BYTES || pos + len > MAX_REASSEMBLY_BYTES) {
+                    return TUPLE_OVERFLOW; // fail fast on bogus/corrupt tuple length
+                }
                 if (pos + len > data.length) return null; // value still split across next BLE chunk
                 String val = new String(data, pos, len, StandardCharsets.UTF_8);
                 map.put(attrId, val);

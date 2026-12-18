@@ -76,6 +76,9 @@ public final class BridgeFilter {
         if (bundleId != null && mutedBundleIds.contains(bundleId)) {
             return Decision.MUTED_DROP;
         }
+        if (ev.eventId == AncsProtocol.EVENT_MODIFIED) {
+            return Decision.SILENT_LOG_ONLY;
+        }
         if (ev.isIncomingCall()) {
             if (isQuietAtHour(currentHour24) && !allowCallsInQuiet) {
                 return Decision.SILENT_LOG_ONLY;

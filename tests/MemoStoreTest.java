@@ -202,6 +202,95 @@ public final class MemoStoreTest {
             check(corruptLoad.listVoiceMemos().isEmpty() && corruptLoad.listChecklists().isEmpty(),
                     "corrupt JSON degrades gracefully to empty lists");
 
+            // 10. Regression test: .tmp cleanup inside writeUtf8FileAtomic catch block & normal writes
+            File tmpTestDir = new File(tmpRoot, "tmp_cleanup_case");
+            MemoStore tmpStore = new MemoStore(tmpTestDir);
+            MemoStore.ChecklistItem t1 = tmpStore.addChecklistItem("Verify atomic tmp cleanup");
+            check(t1 != null, "checklist added in tmpTestDir");
+            File[] afterNormal = tmpTestDir.listFiles();
+            check(afterNormal != null, "tmpTestDir listed");
+            for (File f : afterNormal) {
+                check(!f.getName().endsWith(".tmp"), "no leftover .tmp file after normal save: " + f.getName());
+            }
+
+            // Force IOException on FileOutputStream(tmp) by placing an empty directory at checklists.json.tmp
+            File blockingTmp = new File(tmpTestDir, MemoStore.CHECKLISTS_JSON_FILE + ".tmp");
+            check(blockingTmp.mkdir(), "created empty dir at checklists.json.tmp to trigger IOException catch");
+            tmpStore.save();
+            check(!blockingTmp.exists(), "catch block of writeUtf8FileAtomic cleaned up failed .tmp path");
+            MemoStore verifyFallback = new MemoStore(tmpTestDir);
+            verifyFallback.load();
+            check(verifyFallback.listChecklists().size() == 1
+                            && "Verify atomic tmp cleanup".equals(verifyFallback.listChecklists().get(0).text),
+                    "fallback direct write preserved valid checklists.json after .tmp IOException");
+
+            // Verify saveAsync() persists cleanly with no leftover .tmp files
+            tmpStore.addChecklistItem("Async save check");
+            tmpStore.saveAsync();
+            Thread.sleep(150L);
+            MemoStore verifyAsync = new MemoStore(tmpTestDir);
+            verifyAsync.load();
+            check(verifyAsync.listChecklists().size() == 2, "saveAsync persisted all checklist items");
+            File[] afterAsync = tmpTestDir.listFiles();
+            check(afterAsync != null, "tmpTestDir listed after saveAsync");
+            for (File f : afterAsync) {
+                check(!f.getName().endsWith(".tmp"), "no leftover .tmp file after saveAsync: " + f.getName());
+            }
+
+            // 11. Regression test: .part non-exposure (unfinished recordings hidden from index & audio listing)
+            File partTestDir = new File(tmpRoot, "part_case");
+            check(partTestDir.mkdirs(), "create partTestDir");
+            File partClip = new File(partTestDir, "memo_20261218_200000.m4a.part");
+            File readyClip = new File(partTestDir, "memo_20261218_200001.m4a");
+            File stagingTmp = new File(partTestDir, "memos_index.json.tmp");
+            writeBytes(partClip, new byte[2048]);
+            writeBytes(readyClip, new byte[2048]);
+            writeBytes(stagingTmp, "{}".getBytes(StandardCharsets.UTF_8));
+
+            check(MemoStore.isTemporaryFilename("memo_20261218_200000.m4a.part"),
+                    "isTemporaryFilename flags .m4a.part");
+            check(MemoStore.isTemporaryFilename("MEMO.M4A.PART"),
+                    "isTemporaryFilename flags uppercase .PART");
+            check(MemoStore.isTemporaryFilename("memos_index.json.tmp"),
+                    "isTemporaryFilename flags .tmp");
+            check(!MemoStore.isTemporaryFilename("memo_20261218_200001.m4a"),
+                    "isTemporaryFilename allows finalized .m4a");
+            check(!MemoStore.isTemporaryFilename(null),
+                    "isTemporaryFilename handles null safely");
+
+            MemoStore partStore = new MemoStore(partTestDir);
+            List<File> exposed = partStore.listExposedAudioFiles();
+            check(exposed.size() == 1 && "memo_20261218_200001.m4a".equals(exposed.get(0).getName()),
+                    "listExposedAudioFiles hides .m4a.part and .tmp files and exposes only finalized .m4a");
+
+            boolean rejectedPart = false;
+            try {
+                partStore.addVoiceMemo("memo_20261218_200000.m4a.part", "In Progress", 1797622000000L, 1200L, 2048L);
+            } catch (IllegalArgumentException expected) {
+                rejectedPart = true;
+            }
+            check(rejectedPart, "addVoiceMemo refuses to index unfinished .m4a.part clip");
+
+            // Even if a stale/hand-edited memos_index.json references a .part file, load() filters it out
+            String indexWithPart = "{\n  \"version\": 1,\n  \"memos\": [\n"
+                    + "    {\"id\":\"p1\",\"filename\":\"memo_20261218_200000.m4a.part\",\"title\":\"Unfinished\",\"createdMs\":1,\"durationMs\":1000,\"sizeBytes\":2048},\n"
+                    + "    {\"id\":\"r1\",\"filename\":\"memo_20261218_200001.m4a\",\"title\":\"Finalized\",\"createdMs\":2,\"durationMs\":1500,\"sizeBytes\":2048}\n"
+                    + "  ]\n}\n";
+            writeBytes(new File(partTestDir, MemoStore.MEMOS_INDEX_FILE), indexWithPart.getBytes(StandardCharsets.UTF_8));
+            partStore.load();
+            check(partStore.listVoiceMemos().size() == 1 && "r1".equals(partStore.listVoiceMemos().get(0).id),
+                    "load() filters out .part entries from memos_index.json");
+
+            // Atomic rename from .m4a.part -> .m4a promotes the clip cleanly
+            File promoted = new File(partTestDir, "memo_20261218_200000.m4a");
+            check(partClip.renameTo(promoted), "atomic rename .m4a.part -> .m4a succeeds");
+            check(partStore.listExposedAudioFiles().size() == 2,
+                    "both finalized .m4a files exposed after atomic rename");
+            MemoStore.VoiceMemoItem addedPromoted = partStore.addVoiceMemo(
+                    promoted.getName(), "Promoted Clip", 1797622005000L, 1200L, promoted.length());
+            check(addedPromoted != null && "memo_20261218_200000.m4a".equals(addedPromoted.filename),
+                    "promoted finalized .m4a indexed cleanly");
+
             System.out.println("IWEAR_MEMOSTORE_VERIFIED checks=" + checks);
         } finally {
             deleteRecursive(tmpRoot);
