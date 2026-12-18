@@ -142,12 +142,22 @@ Because iOS guards certain frameworks strictly for Apple Watch, it is important 
 
 ---
 
+## Try It Now on F-Droid & GitHub (MIT Open Source)
+
+Both apps are open-source and available right now via our signed F-Droid repository (works with **F-Droid**, **Droid-ify**, **Neo Store**, and **Obtainium**) while we prepare the Google Play Wear OS listings:
+
+- **F-Droid Repository Page (with QR code & 1-tap add):** [https://keptlive.github.io/iwear-fdroid/](https://keptlive.github.io/iwear-fdroid/)
+- **F-Droid Repo URL:** `https://keptlive.github.io/iwear-fdroid/repo`
+- **SHA-256 Fingerprint:** `57CF9202718690C424103C15DC8D52260E67A9E2087E4070EBB14B0F4875988B`
+- **iWear Link Pro Source & APK Release (`v2.0.0`):** [https://github.com/keptlive/iwear-link](https://github.com/keptlive/iwear-link)
+- **OffGrid Watch Source & APK Release (`v1.0.0`):** [https://github.com/keptlive/offgrid-watch](https://github.com/keptlive/offgrid-watch)
+
+---
+
 ## What's Next
 
-Next up is live field testing both APKs on Galaxy Watch 4 hardware with iOS 18 and our 3-node Heltec V4 LoRa mesh, capturing circular 450×450 Play Store screenshots, and submitting both validated `.aab` bundles to Google Play Console.
+Next up is live field testing both APKs on Galaxy Watch 4 hardware with iOS 18 and our 3-node Heltec V4 LoRa mesh, submitting our `fdroid/*.yml` recipes to the main F-Droid / IzzyOnDroid indexes, and publishing our validated `.aab` bundles on Google Play.
 
 **If you use a Wear OS watch with an iPhone (or build standalone Wear OS / LoRa mesh projects):**
 - What's the #1 feature you've missed most when trying to pair a Galaxy Watch or Pixel Watch to an iPhone?
-- Would you like to join the closed Play Store test track once we open beta signups?
-
-Drop a comment below — I'd love to hear what devices and iOS versions you're running!
+- Try the F-Droid repo above and drop a comment with what watch model + iOS version you're running!
