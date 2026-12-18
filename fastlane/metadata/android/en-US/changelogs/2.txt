@@ -1,0 +1,6 @@
+- Hardened Galaxy Watch 4/5/6/7 BLE pairing (GATT cache refresh, exponential backoff, RPA auth retry, Find My iPhone ping)
+- Added native Wear OS Tile and iPhone Battery Watch Face Complication
+- Added zero-app Bluetooth HID iPhone Camera Shutter (timer, burst, presentation clicker)
+- Added standalone Fitness tracker (HR, Steps, GPS) with pure-Java QR code + token-protected local Wi-Fi Safari GPX/CSV portal
+- Added offline .m4a wrist Voice Memos & Checklists with Wi-Fi Safari transfer
+- Added 1-tap companion link to sister app OffGrid Watch

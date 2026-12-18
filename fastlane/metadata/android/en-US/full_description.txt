@@ -1,0 +1,11 @@
+Use your Wear OS smartwatch (Galaxy Watch 4/5/6/7, Pixel Watch, Wear OS 3/4/5) with an iPhone — no iOS companion app, no account, and no cloud servers required.
+
+Features:
+- Apple ANCS Notifications & Incoming Calls: instant iPhone messages, calls, calendar, and app alerts on your wrist, Answer/Decline calls, Dismiss on iPhone, per-app mute list, overnight Quiet Hours, customizable wrist haptics, Galaxy Watch BLE cache recovery, and Find My iPhone ping.
+- Apple AMS Media Controls: live track title, artist, album, player name, Play/Pause, skip, and volume control.
+- Zero-App Bluetooth HID Camera Shutter & Slide Clicker: snap native iPhone Camera photos, start/stop video, 3s/5s/10s haptic countdown, 3x/5x burst mode, and Keynote/PowerPoint slide remote.
+- Standalone Fitness + Local Wi-Fi Safari GPX/CSV Exporter: track Heart Rate, Steps, and optional GPS on-watch, then scan a QR code on your iPhone Camera to download Apple-Health-ready GPX & CSV workouts over your local Wi-Fi with a per-session token.
+- Offline Wrist Voice Memos & Quick Checklists: record .m4a AAC clips with live level meter, playback, checklists, and 1-scan Wi-Fi transfer to iPhone Safari.
+- Native Wear OS Tile & Watch Face Complication: live iPhone battery percentage complication and quick-launch round AMOLED Tile.
+
+100% open-source, zero trackers, zero ads, zero cloud servers.

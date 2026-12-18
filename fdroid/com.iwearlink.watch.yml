@@ -1,0 +1,28 @@
+Categories:
+  - Connectivity
+  - System
+License: MIT
+AuthorName: keptlive
+SourceCode: https://github.com/keptlive/iwear-link
+IssueTracker: https://github.com/keptlive/iwear-link/issues
+Changelog: https://github.com/keptlive/iwear-link/releases
+
+AutoName: iWear Link Pro
+
+RepoType: git
+Repo: https://github.com/keptlive/iwear-link.git
+
+Builds:
+  - versionName: 2.0.0
+    versionCode: 2
+    commit: v2.0.0
+    output: build/iwear-link-pro-2.0.0.apk
+    prebuild:
+      - ./scripts/fetch-wear-libs.sh
+    build:
+      - ./build-apk.sh
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 2.0.0
+CurrentVersionCode: 2
