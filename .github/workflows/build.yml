@@ -1,0 +1,26 @@
+name: Build & Test iWear Link (Wear OS)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run ANCS / AMS / Filter host tests
+        run: |
+          mkdir -p /tmp/iwt
+          javac -d /tmp/iwt \
+            src/com/iwearlink/watch/AncsProtocol.java \
+            src/com/iwearlink/watch/AmsProtocol.java \
+            src/com/iwearlink/watch/BridgeFilter.java \
+            tests/ProtocolTest.java
+          java -cp /tmp/iwt ProtocolTest
