@@ -1,4 +1,6 @@
 build/
+libs/
+.tmp-fetch/
 *.keystore
 *.jks
 *.apk

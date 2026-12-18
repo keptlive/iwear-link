@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -15,6 +16,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -27,17 +29,27 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Round-screen AMOLED Wear OS interface for iWear Link.
+ * Round-screen AMOLED Wear OS interface for iWear Link Pro v2.0.0.
  *
- * Pure black (#000000) edge-to-edge canvas with circular safe insets so cards never clip on
- * Galaxy Watch 4/5/6/7 or Pixel Watch displays. Three focused tabs:
- *  - Alerts : iOS ANCS notification inbox, 3-step pairing hero, and tap-to-inspect detail actions
- *  - Media  : Apple AMS Now Playing (track/artist, play/pause, skip, volume)
- *  - Setup  : Quiet Hours, per-app mute list, vibration, auto-reconnect, and live ANCS/AMS diagnostics
+ * Pure black (#000000) edge-to-edge canvas with circular safe insets and horizontally scrollable
+ * quick-switch tabs across the complete iPhone independence suite:
+ *  - Alerts  : Apple ANCS notification inbox, 3-step pairing hero, and tap-to-inspect actions
+ *  - Media   : Apple AMS Now Playing (track/artist, play/pause, skip, volume)
+ *  - Shutter : Zero-iOS-app Bluetooth HID Camera Shutter, self-timer, burst, and slide remote
+ *  - Fit     : Standalone Heart Rate, Steps & GPS workout recorder + Wi-Fi Safari GPX/CSV QR export
+ *  - Memo    : Offline .m4a wrist voice recorder & quick checklists + Wi-Fi Safari QR transfer
+ *  - Setup   : Pairing, Find My iPhone ping, Quiet Hours, per-app mute list, diagnostics & OffGrid Watch suite link
  */
 public final class MainActivity extends Activity implements IosBridgeEngine.Listener {
 
-    private static final int REQ_PERMS = 401;
+    public static final String EXTRA_TAB = IWearTileService.EXTRA_TAB;
+    public static final String EXTRA_FROM_SUITE = "com.iwearlink.watch.EXTRA_FROM_SUITE";
+    private static final String OFFGRID_PACKAGE = "com.iwearlink.offgrid";
+    private static final String OFFGRID_EXTRA_FROM_SUITE = "com.iwearlink.offgrid.EXTRA_FROM_SUITE";
+
+    private static final int REQ_BT_PERMS      = 401;
+    private static final int REQ_FITNESS_PERMS = 402;
+    private static final int REQ_MIC_PERM      = 403;
 
     private static final int C_BG       = 0xFF000000;
     private static final int C_CARD     = 0xFF121821;
@@ -53,20 +65,32 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     private static final int C_CORAL    = 0xFFEF4444;
     private static final int C_INK      = 0xFF061018;
 
-    private static final int TAB_ALERTS = 0;
-    private static final int TAB_MEDIA  = 1;
-    private static final int TAB_SETUP  = 2;
+    private static final int TAB_ALERTS  = 0;
+    private static final int TAB_MEDIA   = 1;
+    private static final int TAB_SHUTTER = 2;
+    private static final int TAB_FITNESS = 3;
+    private static final int TAB_MEMO    = 4;
+    private static final int TAB_SETUP   = 5;
+    private static final int TAB_COUNT   = 6;
 
     private IosBridgeEngine engine;
     private int activeTab = TAB_ALERTS;
     private AncsProtocol.NotificationDetail inspectedNotif = null;
     private boolean pendingStartPairAfterPerm = false;
+    private boolean pendingShutterAfterPerm = false;
+
+    // Modular Pro tab controllers
+    private ShutterPaneBuilder shutterBuilder;
+    private FitnessPaneBuilder fitnessBuilder;
+    private MemoPaneBuilder memoBuilder;
 
     // Shared chrome
-    private Button[] tabBtns = new Button[3];
+    private HorizontalScrollView navScroll;
+    private final Button[] tabBtns = new Button[TAB_COUNT];
     private TextView statusPill;
     private FrameLayout contentHost;
-    private View alertsPane, mediaPane, setupPane;
+    private final View[] tabPanes = new View[TAB_COUNT];
+    private FrameLayout wifiQrOverlay;
 
     // Alerts pane
     private LinearLayout alertsContainer;
@@ -77,7 +101,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     private ProgressBar mediaVolBar;
 
     // Setup pane
-    private Button pairBtn, pauseBtn, quietBtn, quietCallsBtn, vibBtn, autoBtn;
+    private Button pairBtn, pauseBtn, quietBtn, quietCallsBtn, vibBtn, autoBtn, offGridBtn;
     private LinearLayout muteAppsContainer;
     private TextView diagTxt;
 
@@ -90,6 +114,13 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         engine = IosBridgeEngine.get(this);
+
+        shutterBuilder = new ShutterPaneBuilder(this, () -> {
+            pendingShutterAfterPerm = true;
+            requestBluetoothPermissionsOnly();
+        });
+        fitnessBuilder = new FitnessPaneBuilder(this, this::requestFitnessPermissions);
+        memoBuilder = new MemoPaneBuilder(this, this::requestMicPermission, this::openWifiTransferOverlay);
 
         setContentView(buildRootLayout());
         selectTab(TAB_ALERTS);
@@ -115,8 +146,22 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
                 if (d.uid == uid) {
                     inspectedNotif = d;
                     selectTab(TAB_ALERTS);
-                    break;
+                    return;
                 }
+            }
+        }
+        String tabExtra = intent.getStringExtra(EXTRA_TAB);
+        if (tabExtra != null && !tabExtra.isEmpty()) {
+            switch (tabExtra.toLowerCase(Locale.US)) {
+                case "alerts":  selectTab(TAB_ALERTS);  break;
+                case "media":   selectTab(TAB_MEDIA);   break;
+                case "shutter": selectTab(TAB_SHUTTER); break;
+                case "fitness":
+                case "fit":     selectTab(TAB_FITNESS); break;
+                case "memo":
+                case "notes":   selectTab(TAB_MEMO);    break;
+                case "setup":   selectTab(TAB_SETUP);   break;
+                default: break;
             }
         }
     }
@@ -134,36 +179,56 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         super.onPause();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (shutterBuilder != null) shutterBuilder.onDestroy();
+        if (fitnessBuilder != null) fitnessBuilder.onDestroy();
+        if (memoBuilder != null) memoBuilder.onDestroy();
+        super.onDestroy();
+    }
+
     // ------------------------------------------------------------------ Layout
 
     private View buildRootLayout() {
-        int sidePad = dp(18);
+        int sidePad = dp(16);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
-        root.setPadding(sidePad, dp(16), sidePad, dp(12));
+        root.setPadding(sidePad, dp(15), sidePad, dp(10));
 
-        // 1. Compact circular-safe top nav pills (Alerts | Media | Setup)
+        // 1. Circular-safe horizontally scrollable Pro tab bar
+        navScroll = new HorizontalScrollView(this);
+        navScroll.setHorizontalScrollBarEnabled(false);
+        navScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.setGravity(Gravity.CENTER);
-        String[] labels = {"Alerts", "Media", "Setup"};
-        for (int i = 0; i < 3; i++) {
+        nav.setGravity(Gravity.CENTER_VERTICAL);
+        nav.setPadding(dp(8), 0, dp(8), 0);
+
+        String[] labels = {"Alerts", "Media", "Shutter", "Fit", "Memo", "Setup"};
+        for (int i = 0; i < TAB_COUNT; i++) {
             final int idx = i;
             Button b = makePillButton(labels[i], C_CARD, C_MUTED, 10.5f);
-            b.setPadding(dp(6), dp(5), dp(6), dp(5));
+            b.setPadding(dp(10), dp(5), dp(10), dp(5));
+            b.setSingleLine(true);
             b.setOnClickListener(v -> {
+                closeWifiTransferOverlay(false);
                 inspectedNotif = null;
                 selectTab(idx);
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(dp(2), 0, dp(2), 0);
             nav.addView(b, lp);
             tabBtns[i] = b;
         }
-        LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        navLp.setMargins(dp(12), 0, dp(12), dp(6));
-        root.addView(nav, navLp);
+        navScroll.addView(nav);
+
+        LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        navLp.setMargins(dp(8), 0, dp(8), dp(5));
+        root.addView(navScroll, navLp);
 
         // 2. Compact live iOS connection status pill
         statusPill = new TextView(this);
@@ -176,24 +241,36 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
         styleRounded(statusPill, C_CARD, dp(12), C_LINE);
         statusPill.setOnClickListener(v -> {
+            closeWifiTransferOverlay(false);
             if (engine.state == IosBridgeEngine.State.IDLE) {
                 requestPermissionsAndStart(true);
             } else {
                 selectTab(TAB_SETUP);
             }
         });
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stLp.setMargins(dp(8), 0, dp(8), dp(6));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.setMargins(dp(8), 0, dp(8), dp(5));
         root.addView(statusPill, stLp);
 
-        // 3. Active tab content container
+        // 3. Active tab content container + optional shared Wi-Fi QR transfer overlay
         contentHost = new FrameLayout(this);
-        alertsPane = buildAlertsPane();
-        mediaPane  = buildMediaPane();
-        setupPane  = buildSetupPane();
-        contentHost.addView(alertsPane);
-        contentHost.addView(mediaPane);
-        contentHost.addView(setupPane);
+        tabPanes[TAB_ALERTS]  = buildAlertsPane();
+        tabPanes[TAB_MEDIA]   = buildMediaPane();
+        tabPanes[TAB_SHUTTER] = shutterBuilder.build();
+        tabPanes[TAB_FITNESS] = fitnessBuilder.build();
+        tabPanes[TAB_MEMO]    = memoBuilder.build();
+        tabPanes[TAB_SETUP]   = buildSetupPane();
+        for (View p : tabPanes) {
+            contentHost.addView(p);
+        }
+
+        wifiQrOverlay = new FrameLayout(this);
+        wifiQrOverlay.setBackgroundColor(C_BG);
+        wifiQrOverlay.setVisibility(View.GONE);
+        contentHost.addView(wifiQrOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         root.addView(contentHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return root;
     }
@@ -264,7 +341,8 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         LinearLayout vRow = new LinearLayout(this);
         vRow.setOrientation(LinearLayout.HORIZONTAL);
         vRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         vLp.setMargins(dp(4), dp(12), dp(4), dp(4));
 
         Button volDown = makePillButton("−", C_CARD_HI, C_WHITE, 14f);
@@ -298,7 +376,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         ScrollView sv = makeRoundScrollView();
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(0, dp(2), 0, dp(36));
+        col.setPadding(0, dp(2), 0, dp(38));
 
         // Connection controls
         pairBtn = makePillButton("Pair iPhone", C_CYAN, C_INK, 12.5f);
@@ -319,7 +397,16 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         });
         pRow.addView(pauseBtn, weightMarginLp(1f, dp(3)));
         pRow.addView(forgetBtn, weightMarginLp(1f, dp(3)));
-        col.addView(pRow, fullWidthLp(dp(8)));
+        col.addView(pRow, fullWidthLp(dp(6)));
+
+        // Pro Quick Tools: Find My iPhone + Wi-Fi Safari Export
+        Button findBtn = makePillButton("Find My iPhone (Ping)", C_CARD_HI, C_EMERALD, 11f);
+        findBtn.setOnClickListener(v -> toast(engine.pingIphoneFindAlert()));
+        col.addView(findBtn, fullWidthLp(dp(5)));
+
+        Button wifiBtn = makePillButton("Wi-Fi Safari Transfer (QR)", C_CARD_HI, C_CYAN, 11f);
+        wifiBtn.setOnClickListener(v -> openWifiTransferOverlay());
+        col.addView(wifiBtn, fullWidthLp(dp(8)));
 
         // Quiet Hours & Haptics
         col.addView(makeSectionHeader("Quiet Hours & Haptics"));
@@ -361,6 +448,32 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         muteAppsContainer.setOrientation(LinearLayout.VERTICAL);
         col.addView(muteAppsContainer, fullWidthLp(dp(8)));
 
+        // Sister App Companion Link: OffGrid Watch (LoRa Mesh)
+        col.addView(makeSectionHeader("Companion Watch App"));
+        LinearLayout suiteCard = new LinearLayout(this);
+        suiteCard.setOrientation(LinearLayout.VERTICAL);
+        suiteCard.setPadding(dp(10), dp(9), dp(10), dp(9));
+        styleRounded(suiteCard, C_CARD, dp(12), C_LINE);
+
+        TextView sTitle = new TextView(this);
+        sTitle.setText("OffGrid Watch · LoRa Mesh");
+        sTitle.setTextColor(C_WHITE);
+        sTitle.setTextSize(11.5f);
+        sTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        suiteCard.addView(sTitle);
+
+        TextView sSub = new TextView(this);
+        sSub.setText("Off-grid LoRa messaging with a Heltec V4 radio — no phone or cell service needed.");
+        sSub.setTextColor(C_MUTED);
+        sSub.setTextSize(10f);
+        sSub.setPadding(0, dp(2), 0, dp(7));
+        suiteCard.addView(sSub);
+
+        offGridBtn = makePillButton("Open OffGrid Watch", C_CARD_HI, C_EMERALD, 11f);
+        offGridBtn.setOnClickListener(v -> launchOrInstallOffGridWatch());
+        suiteCard.addView(offGridBtn);
+        col.addView(suiteCard, fullWidthLp(dp(8)));
+
         // Diagnostics & Demo Test button
         col.addView(makeSectionHeader("Link Status"));
         diagTxt = new TextView(this);
@@ -379,24 +492,112 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         return sv;
     }
 
+    // ------------------------------------------------------------------ Shared Wi-Fi QR Overlay
+
+    private void openWifiTransferOverlay() {
+        LocalWifiPortalServer srv = LocalWifiPortalServer.get(this);
+        String url = srv.isRunning() ? srv.getShareUrl() : srv.startPortal();
+        if (url == null || url.isEmpty()) {
+            toast("Connect watch to Wi-Fi to export to iPhone");
+            return;
+        }
+        wifiQrOverlay.removeAllViews();
+        ScrollView sv = makeRoundScrollView();
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, dp(2), 0, dp(32));
+
+        View qrCard = FitnessPaneBuilder.buildQrCard(
+                this, url, "Scan on iPhone Camera", () -> closeWifiTransferOverlay(true));
+        wrap.addView(qrCard, fullWidthLp(dp(6)));
+
+        Button hideBtn = makePillButton("Keep Running & Back", C_CARD, C_MUTED, 10.5f);
+        hideBtn.setOnClickListener(v -> closeWifiTransferOverlay(false));
+        wrap.addView(hideBtn, fullWidthLp(0));
+
+        sv.addView(wrap);
+        wifiQrOverlay.addView(sv);
+        wifiQrOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void closeWifiTransferOverlay(boolean stopServer) {
+        if (stopServer) {
+            LocalWifiPortalServer.get(this).stopPortal();
+        }
+        if (wifiQrOverlay != null) {
+            wifiQrOverlay.setVisibility(View.GONE);
+            wifiQrOverlay.removeAllViews();
+        }
+    }
+
+    // ------------------------------------------------------------------ Sister App Link (OffGrid Watch)
+
+    private boolean isOffGridWatchInstalled() {
+        try {
+            return getPackageManager().getLaunchIntentForPackage(OFFGRID_PACKAGE) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void launchOrInstallOffGridWatch() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(OFFGRID_PACKAGE);
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                launch.putExtra(OFFGRID_EXTRA_FROM_SUITE, getPackageName());
+                startActivity(launch);
+                return;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Intent market = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + OFFGRID_PACKAGE));
+            market.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(market);
+        } catch (Throwable e) {
+            try {
+                Intent web = new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/apps/details?id=" + OFFGRID_PACKAGE));
+                web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(web);
+            } catch (Throwable ignored) {
+                toast("Search Google Play for OffGrid Watch");
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ UI Refresh
 
     private void selectTab(int idx) {
+        if (idx < 0 || idx >= TAB_COUNT) idx = TAB_ALERTS;
         activeTab = idx;
-        alertsPane.setVisibility(idx == TAB_ALERTS ? View.VISIBLE : View.GONE);
-        mediaPane.setVisibility(idx == TAB_MEDIA ? View.VISIBLE : View.GONE);
-        setupPane.setVisibility(idx == TAB_SETUP ? View.VISIBLE : View.GONE);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < TAB_COUNT; i++) {
+            tabPanes[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             boolean active = (i == idx);
-            int accent = (i == TAB_MEDIA) ? C_VIOLET : C_CYAN;
+            int accent = tabAccent(i);
             styleRounded(tabBtns[i], active ? C_CARD_HI : C_CARD, dp(12), active ? accent : C_LINE);
             tabBtns[i].setTextColor(active ? C_WHITE : C_MUTED);
         }
+        final Button targetBtn = tabBtns[idx];
+        navScroll.post(() -> {
+            int centerX = targetBtn.getLeft() - (navScroll.getWidth() - targetBtn.getWidth()) / 2;
+            navScroll.smoothScrollTo(Math.max(0, centerX), 0);
+        });
         refreshUi();
     }
 
+    private static int tabAccent(int idx) {
+        switch (idx) {
+            case TAB_MEDIA:   return C_VIOLET;
+            case TAB_SHUTTER: return C_EMERALD;
+            case TAB_FITNESS: return C_EMERALD;
+            case TAB_MEMO:    return C_AMBER;
+            default:          return C_CYAN;
+        }
+    }
+
     private void refreshUi() {
-        // Status pill
         int dotCol = (engine.state == IosBridgeEngine.State.CONNECTED) ? C_EMERALD
                 : (engine.state == IosBridgeEngine.State.IDLE ? C_DIM : C_CYAN);
         String name = engine.pairedName.isEmpty() ? "iPhone" : engine.pairedName;
@@ -409,9 +610,15 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         statusPill.setTextColor(dotCol == C_DIM ? C_MUTED : C_WHITE);
         styleRounded(statusPill, C_CARD, dp(12), dotCol);
 
-        if (activeTab == TAB_ALERTS) refreshAlertsPane();
-        else if (activeTab == TAB_MEDIA) refreshMediaPane();
-        else refreshSetupPane();
+        switch (activeTab) {
+            case TAB_ALERTS:  refreshAlertsPane(); break;
+            case TAB_MEDIA:   refreshMediaPane();  break;
+            case TAB_SHUTTER: shutterBuilder.refresh(); break;
+            case TAB_FITNESS: fitnessBuilder.refresh(); break;
+            case TAB_MEMO:    memoBuilder.refresh();    break;
+            case TAB_SETUP:   refreshSetupPane();  break;
+            default: break;
+        }
     }
 
     private void refreshAlertsPane() {
@@ -422,7 +629,6 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             return;
         }
 
-        // Active incoming call banner if ringing
         if (engine.activeIncomingCall != null) {
             AncsProtocol.NotificationDetail call = engine.activeIncomingCall;
             Button callBtn = makePillButton("Incoming Call: " + call.title, C_EMERALD, C_INK, 12f);
@@ -452,8 +658,8 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
 
             TextView body = new TextView(this);
             body.setText(engine.state == IosBridgeEngine.State.CONNECTED
-                    ? "New iPhone messages, calls, and app alerts will appear here automatically."
-                    : "1. Tap Pair iPhone below\n2. On iPhone open Settings › Bluetooth\n3. Tap this watch & Allow Notifications");
+                    ? "iPhone messages, calls, and alerts appear here automatically."
+                    : "1. Tap Pair iPhone below\n2. Open iPhone Settings › Bluetooth\n3. Tap this watch & Allow Notifications");
             body.setTextColor(C_MUTED);
             body.setTextSize(10.8f);
             body.setPadding(0, dp(6), 0, dp(10));
@@ -471,7 +677,6 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             return;
         }
 
-        // Clear all pill when >= 2 notifications
         if (engine.notifications.size() >= 2) {
             Button clr = makePillButton("Clear watch inbox (" + engine.notifications.size() + ")", C_CARD, C_MUTED, 10.5f);
             clr.setOnClickListener(v -> engine.clearInboxLocally());
@@ -482,7 +687,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setPadding(dp(11), dp(8), dp(11), dp(8));
-            styleRounded(card, C_CARD, dp(12), categoryColor(d.categoryId) & 0x66FFFFFF | 0x22000000);
+            styleRounded(card, C_CARD, dp(12), (categoryColor(d.categoryId) & 0x66FFFFFF) | 0x22000000);
 
             LinearLayout hdr = new LinearLayout(this);
             hdr.setOrientation(LinearLayout.HORIZONTAL);
@@ -652,6 +857,11 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         autoBtn.setText("Auto: " + (engine.autoReconnect ? "On" : "Off"));
         autoBtn.setTextColor(engine.autoReconnect ? C_EMERALD : C_MUTED);
 
+        boolean offGridInstalled = isOffGridWatchInstalled();
+        offGridBtn.setText(offGridInstalled ? "Open OffGrid Watch" : "Get OffGrid Watch on Play");
+        offGridBtn.setTextColor(offGridInstalled ? C_EMERALD : C_CYAN);
+        styleRounded(offGridBtn, C_CARD_HI, dp(16), offGridInstalled ? C_EMERALD : C_CYAN);
+
         muteAppsContainer.removeAllViews();
         Map<String, String> known = engine.getKnownAppsSnapshot();
         if (known.isEmpty()) {
@@ -680,8 +890,14 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         d.append("State: ").append(engine.state.label).append('\n');
         d.append("ANCS:  ").append(engine.ancsReady ? "Ready" : "Waiting")
          .append("  |  AMS: ").append(engine.amsReady ? "Ready" : "Waiting").append('\n');
-        d.append("iPhone Bat: ").append(engine.iphoneBatteryPct >= 0 ? (engine.iphoneBatteryPct + "%") : "--")
+        d.append("iPhone: ").append(engine.iphoneBatteryPct >= 0 ? (engine.iphoneBatteryPct + "%") : "--")
          .append("  |  Rx: ").append(engine.rxNotificationsTotal);
+        if (engine.gattCacheRefreshCount > 0) {
+            d.append("\nCache Fix: ").append(engine.gattCacheRefreshCount);
+        }
+        if (engine.lastDiagnosticHint != null && !engine.lastDiagnosticHint.isEmpty()) {
+            d.append("\nHint: ").append(engine.lastDiagnosticHint);
+        }
         diagTxt.setText(d.toString());
     }
 
@@ -718,7 +934,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
 
     // ------------------------------------------------------------------ Permissions
 
-    private String[] requiredPermissions() {
+    private String[] requiredBluetoothPermissions() {
         List<String> list = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= 31) {
             list.add(Manifest.permission.BLUETOOTH_ADVERTISE);
@@ -732,7 +948,7 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     }
 
     private boolean hasAllBluetoothPermissions() {
-        for (String p : requiredPermissions()) {
+        for (String p : requiredBluetoothPermissions()) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
         }
         return true;
@@ -745,18 +961,52 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
             return;
         }
         pendingStartPairAfterPerm = pairMode;
-        requestPermissions(requiredPermissions(), REQ_PERMS);
+        pendingShutterAfterPerm = false;
+        requestPermissions(requiredBluetoothPermissions(), REQ_BT_PERMS);
+    }
+
+    private void requestBluetoothPermissionsOnly() {
+        if (hasAllBluetoothPermissions()) {
+            CameraShutterEngine.get(this).start();
+            shutterBuilder.refresh();
+            return;
+        }
+        requestPermissions(requiredBluetoothPermissions(), REQ_BT_PERMS);
+    }
+
+    private void requestFitnessPermissions() {
+        String[] perms = {
+                Manifest.permission.BODY_SENSORS,
+                Manifest.permission.ACTIVITY_RECOGNITION,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+        };
+        requestPermissions(perms, REQ_FITNESS_PERMS);
+    }
+
+    private void requestMicPermission() {
+        requestPermissions(new String[]{ Manifest.permission.RECORD_AUDIO }, REQ_MIC_PERM);
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_PERMS) {
+        if (requestCode == REQ_BT_PERMS) {
             if (hasAllBluetoothPermissions()) {
-                AncsBridgeService.start(this, pendingStartPairAfterPerm);
+                if (pendingShutterAfterPerm) {
+                    pendingShutterAfterPerm = false;
+                    CameraShutterEngine.get(this).start();
+                    shutterBuilder.refresh();
+                } else {
+                    AncsBridgeService.start(this, pendingStartPairAfterPerm);
+                }
             } else {
-                toast("Grant Bluetooth & Notification permissions to pair");
+                toast("Grant Bluetooth & Notification permissions");
             }
+        } else if (requestCode == REQ_FITNESS_PERMS) {
+            fitnessBuilder.refresh();
+        } else if (requestCode == REQ_MIC_PERM) {
+            memoBuilder.refresh();
         }
     }
 

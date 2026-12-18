@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">iWear Link</string>
+    <string name="app_name">iWear Link Pro</string>
+    <string name="tile_label">iWear Link Pro</string>
+    <string name="tile_description">Live iPhone link status, Alerts, Camera Shutter, Media, Fitness, and Voice Memo shortcuts.</string>
+    <string name="complication_label">iPhone Battery</string>
 </resources>

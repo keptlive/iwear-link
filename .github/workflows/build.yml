@@ -1,8 +1,7 @@
-name: Build & Test iWear Link (Wear OS)
+name: Build iWear Link Pro (Wear OS APK & Play AAB)
 
 on:
   push:
-    branches: ["main"]
   pull_request:
   workflow_dispatch:
 
@@ -14,13 +13,41 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-      - name: Run ANCS / AMS / Filter host tests
+          java-version: '17'
+      - name: Run pure-Java host unit tests
         run: |
-          mkdir -p /tmp/iwt
-          javac -d /tmp/iwt \
+          mkdir -p /tmp/test-out
+          javac -d /tmp/test-out \
             src/com/iwearlink/watch/AncsProtocol.java \
             src/com/iwearlink/watch/AmsProtocol.java \
             src/com/iwearlink/watch/BridgeFilter.java \
-            tests/ProtocolTest.java
-          java -cp /tmp/iwt ProtocolTest
+            src/com/iwearlink/watch/HidDescriptor.java \
+            src/com/iwearlink/watch/QrMatrix.java \
+            src/com/iwearlink/watch/MemoStore.java \
+            tests/ProtocolTest.java \
+            tests/HidShutterTest.java \
+            tests/MemoStoreTest.java
+          java -cp /tmp/test-out ProtocolTest
+          java -cp /tmp/test-out HidShutterTest
+          java -cp /tmp/test-out MemoStoreTest
+      - name: Render Play Store 512px icon & Tile preview
+        run: |
+          python3 scripts/render-assets.py
+          python3 scripts/render-tile-preview.py
+      - name: Fetch Jetpack Wear libs & build signed APK + Play AAB
+        run: |
+          ./scripts/fetch-wear-libs.sh
+          ANDROID_SDK_DIR="$ANDROID_HOME/platforms" \
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" \
+          AAPT_ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar" \
+          D8_JAR="$ANDROID_HOME/build-tools/35.0.0/lib/d8.jar" \
+          PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH" \
+          ./build-apk.sh && ./build-aab.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iwear-link-pro-2.0.0
+          path: |
+            build/iwear-link-pro-2.0.0.apk
+            build/iwear-link-pro-2.0.0-release.aab
+            store/icon-512.png
+            res/drawable-nodpi/tile_preview.png

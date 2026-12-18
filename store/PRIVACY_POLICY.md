@@ -1,21 +1,26 @@
-# Privacy Policy — iWear Link
+# Privacy Policy — iWear Link Pro
 
-**Effective date:** December 18, 2026
+**Effective Date:** December 18, 2026
+**App:** iWear Link Pro (`com.iwearlink.watch`)
 
-**iWear Link** is a standalone Wear OS Bluetooth Low Energy (BLE) utility that connects your Wear OS watch directly to your iOS device over local Bluetooth.
+## Summary
+**iWear Link Pro does not collect, transmit, sell, or share any personal data.** Everything runs 100% locally on your Wear OS smartwatch, your paired iPhone over direct Bluetooth, and (only when you explicitly activate Wi-Fi export) your own local Wi-Fi network.
 
-## 1. Zero Data Collection
-- iWear Link **does not collect, store on any server, sell, or share any personal data**.
-- The app **does not request Internet permission** and makes **zero network connections**.
-- All iOS notifications, media metadata, and battery readings travel exclusively over an encrypted local Bluetooth Low Energy connection between your iOS device and your watch, and remain strictly in your watch's local memory.
+## Data Processed Strictly On-Device
+- **Bluetooth Notifications, Call Alerts, Media & Battery (ANCS / AMS):** Received directly from your paired iPhone over encrypted Bluetooth Low Energy to display alerts, answer/decline calls, show iPhone battery level, and control media playback. Notification text is kept temporarily in memory (up to 50 recent items) and is never uploaded anywhere.
+- **Bluetooth HID Camera Shutter:** Sends standard local Bluetooth HID Volume-Up and slide keystrokes to your paired iPhone or host device. No photos or camera streams are accessed by the watch.
+- **Fitness Workouts (Heart Rate, Steps, Optional GPS):** Only collected when you explicitly start a workout. Saved locally in private app storage on the watch as JSON and GPX files so you can export them to your own iPhone.
+- **Voice Memos & Checklists (Microphone):** Only recorded when you explicitly tap Record. Audio clips (`.m4a`) and checklists stay strictly in private app storage on the watch until you delete them or export them.
+- **Local Wi-Fi Safari Export:** When you explicitly tap *Export to iPhone (Wi-Fi QR)*, the watch starts a temporary local-LAN HTTP server bound on your local Wi-Fi network protected by a random per-session token, and automatically shuts it down after 10 minutes of inactivity or when you tap Stop. **No data ever leaves your local Wi-Fi network and zero outbound internet connections are made.**
 
-## 2. Permissions Used
-- **Bluetooth (`BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN` with `neverForLocation`):** Required solely to pair with your iOS device and read Apple Notification Center Service (ANCS), Apple Media Service (AMS), and Battery Service data locally.
-- **Notifications (`POST_NOTIFICATIONS`) & Vibration (`VIBRATE`):** Required to display mirrored iOS alerts and vibrate your watch.
-- **Foreground Service (`FOREGROUND_SERVICE_CONNECTED_DEVICE`) & Boot (`RECEIVE_BOOT_COMPLETED`):** Keeps your local Bluetooth link connected while the watch screen is off and restores it after reboot when Auto-Reconnect is enabled.
+## Third Parties, Ads & Analytics
+- **Zero cloud servers**
+- **Zero analytics or crash-reporting SDKs**
+- **Zero advertising SDKs**
+- **Zero user accounts**
 
-## 3. Local Preferences
-Your paired device address, Quiet Hours schedule, vibration preference, and per-app mute list are saved locally on your watch in Android `SharedPreferences` and are deleted when you tap **Forget** or uninstall the app.
+## Data Deletion
+You can clear cached alerts, delete individual workouts, voice memos, or checklists inside the app at any time, clear paired Bluetooth state via *Setup → Forget*, or uninstall the app to permanently remove all on-device data.
 
-## 4. Contact
-Questions or support requests: update with your support email before publishing on Google Play.
+## Contact
+For support or privacy questions, contact the developer via the support email listed on the Google Play Store page for **iWear Link Pro**.

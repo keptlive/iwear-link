@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build signed Google Play Store Android App Bundle (.aab) for Wear OS using aapt2 + d8 + bundletool.
+# Build & validate signed Google Play Store Android App Bundle (.aab) for iWear Link Pro v2.0.0.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -12,6 +12,12 @@ KEYSTORE=${KEYSTORE:-$HOME/.android/iwear-link-upload.keystore}
 KEY_ALIAS=${KEY_ALIAS:-iwear-upload}
 KEY_PASS=${KEY_PASS:-iwearlink}
 
+if [ ! -d "libs" ] || [ -z "$(ls -A libs/*.jar 2>/dev/null)" ]; then
+    ./scripts/fetch-wear-libs.sh
+fi
+WEAR_JARS=(libs/*.jar)
+WEAR_CP=$(IFS=:; echo "${WEAR_JARS[*]}")
+
 if [ ! -f "$BUNDLETOOL_JAR" ]; then
     mkdir -p "$(dirname "$BUNDLETOOL_JAR")"
     echo "Downloading official Google bundletool-all-1.17.2.jar..."
@@ -21,9 +27,9 @@ fi
 
 B=build/aab
 rm -rf "$B"
-mkdir -p "$B/gen" "$B/classes" "$B/dex" "$B/res_flat" "$B/module"
+mkdir -p "$B/gen" "$B/classes" "$B/dex" "$B/res_flat"
 
-# 1. Compile resources and link into proto-format APK required by Android App Bundles
+# 1. Compile resources & link into proto-format APK required by Android App Bundles
 aapt2 compile --dir res -o "$B/res_flat/resources.zip"
 aapt2 link \
     --proto-format \
@@ -34,19 +40,23 @@ aapt2 link \
     --auto-add-overlay \
     "$B/res_flat/resources.zip"
 
-# 2. Compile Java -> DEX
+# 2. Compile Java 17 -> DEX
 javac -nowarn -Xlint:-options -source 17 -target 17 \
-    -cp "$ANDROID_JAR" -d "$B/classes" \
+    -cp "$ANDROID_JAR:$WEAR_CP" -d "$B/classes" \
     $(find src "$B/gen" -name '*.java')
 
 java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 30 \
     --lib "$ANDROID_JAR" --output "$B/dex" \
-    $(find "$B/classes" -name '*.class')
+    $(find "$B/classes" -name '*.class') \
+    "${WEAR_JARS[@]}"
 
-# 3. Assemble base.zip module layout (manifest/AndroidManifest.xml, resources.pb, res/, dex/classes.dex)
-python3 - "$B/proto.apk" "$B/dex/classes.dex" "$B/base.zip" <<'PYEOF'
-import sys, zipfile
-proto_apk, dex_path, out_zip = sys.argv[1:4]
+# 3. Assemble base.zip module layout (manifest/AndroidManifest.xml, resources.pb, res/, dex/classes*.dex)
+python3 - "$B/proto.apk" "$B/dex" "$B/base.zip" <<'PYEOF'
+import glob, os, sys, zipfile
+proto_apk, dex_dir, out_zip = sys.argv[1:4]
+dex_files = sorted(glob.glob(os.path.join(dex_dir, "classes*.dex")))
+if not dex_files:
+    raise SystemExit("No DEX files produced")
 with zipfile.ZipFile(proto_apk, "r") as zin, zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zout:
     for info in zin.infolist():
         data = zin.read(info.filename)
@@ -54,12 +64,13 @@ with zipfile.ZipFile(proto_apk, "r") as zin, zipfile.ZipFile(out_zip, "w", zipfi
             zout.writestr("manifest/AndroidManifest.xml", data)
         else:
             zout.writestr(info.filename, data)
-    zout.write(dex_path, "dex/classes.dex")
+    for dex in dex_files:
+        zout.write(dex, "dex/" + os.path.basename(dex))
 PYEOF
 
-# 4. Build valid Android App Bundle (.aab) via official Google bundletool
+# 4. Build Android App Bundle (.aab) via Google bundletool
 mkdir -p build
-OUT="build/iwear-link-1.0.0-release.aab"
+OUT="build/iwear-link-pro-2.0.0-release.aab"
 rm -f "$OUT"
 java -jar "$BUNDLETOOL_JAR" build-bundle \
     --modules="$B/base.zip" \
@@ -78,6 +89,6 @@ jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
     -keystore "$KEYSTORE" -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
     "$OUT" "$KEY_ALIAS" >/dev/null
 
-# 6. Validate bundle integrity with bundletool
+# 6. Validate bundle integrity
 java -jar "$BUNDLETOOL_JAR" validate --bundle="$OUT"
 echo "BUILT_PLAY_AAB: $OUT ($(stat -c %s "$OUT") bytes)"
