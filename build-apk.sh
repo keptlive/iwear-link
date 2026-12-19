@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build signed standalone Wear OS APK for iWear Link Pro v2.0.0 (direct ADB sideload to Galaxy Watch / Wear OS).
+# Build signed standalone Wear OS APK for iWear Link Pro v2.1.1 (direct ADB sideload to Galaxy Watch / Wear OS).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -53,7 +53,7 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 
 mkdir -p build
-OUT="build/iwear-link-pro-2.1.0.apk"
+OUT="build/iwear-link-pro-2.1.1.apk"
 apksigner sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEY_PASS" \
     --out "$OUT" "$B/app.aligned.apk"
 apksigner verify "$OUT"

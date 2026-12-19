@@ -1,0 +1,3 @@
+- Updated Setup tab Companion Watch Apps card to link directly to both sister LoRa apps: OffGrid Messages (com.iwearlink.messages) and OffGrid Radio (com.iwearlink.offgrid)
+- Added package visibility (<queries>) and live install-state caching for both OffGrid Messages and OffGrid Radio
+- Added unified sibling-app launcher with direct launch or F-Droid repository / Play Store fallback

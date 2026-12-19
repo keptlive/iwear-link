@@ -36,7 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Round-screen AMOLED Wear OS interface for iWear Link Pro v2.1.0.
+ * Round-screen AMOLED Wear OS interface for iWear Link Pro v2.1.1.
  *
  * Pure black (#000000) edge-to-edge canvas with circular-safe insets, rotary bezel/crown support,
  * full-screen centered Wi-Fi QR transfer overlay, Android 15 predictive back handling, lazy
@@ -47,8 +47,11 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
 
     public static final String EXTRA_TAB = IWearTileService.EXTRA_TAB;
     public static final String EXTRA_FROM_SUITE = "com.iwearlink.watch.EXTRA_FROM_SUITE";
-    private static final String OFFGRID_PACKAGE = "com.iwearlink.offgrid";
-    private static final String OFFGRID_EXTRA_FROM_SUITE = "com.iwearlink.offgrid.EXTRA_FROM_SUITE";
+    private static final String OFFGRID_MESSAGES_PACKAGE = "com.iwearlink.messages";
+    private static final String OFFGRID_MESSAGES_EXTRA_FROM_SUITE = "com.iwearlink.messages.EXTRA_FROM_SUITE";
+    private static final String OFFGRID_RADIO_PACKAGE = "com.iwearlink.offgrid";
+    private static final String OFFGRID_RADIO_EXTRA_FROM_SUITE = "com.iwearlink.offgrid.EXTRA_FROM_SUITE";
+    private static final String FDROID_REPO_URL = "https://keptlive.github.io/iwear-fdroid/";
     private static final String STATE_ACTIVE_TAB = "active_tab";
 
     private static final int REQ_BT_PERMS      = 401;
@@ -82,7 +85,8 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     private AncsProtocol.NotificationDetail inspectedNotif = null;
     private boolean pendingStartPairAfterPerm = false;
     private boolean pendingShutterAfterPerm = false;
-    private boolean cachedOffGridInstalled = false;
+    private boolean cachedOffGridMessagesInstalled = false;
+    private boolean cachedOffGridRadioInstalled = false;
     private boolean wifiQrVisible = false;
     private String lastQrOverlayUrl = "";
     private int lastAlertsSignature = 0;
@@ -130,7 +134,8 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     private ProgressBar mediaVolBar;
 
     // Setup pane
-    private Button pairBtn, pauseBtn, quietBtn, quietCallsBtn, vibBtn, autoBtn, offGridBtn;
+    private Button pairBtn, pauseBtn, quietBtn, quietCallsBtn, vibBtn, autoBtn;
+    private Button offGridMessagesBtn, offGridRadioBtn;
     private LinearLayout muteAppsContainer;
     private TextView diagTxt;
 
@@ -162,7 +167,8 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
                 this::openWifiTransferOverlay);
 
         setContentView(buildRootLayout());
-        cachedOffGridInstalled = isOffGridWatchInstalled();
+        cachedOffGridMessagesInstalled = isPackageInstalled(OFFGRID_MESSAGES_PACKAGE);
+        cachedOffGridRadioInstalled = isPackageInstalled(OFFGRID_RADIO_PACKAGE);
         selectTab(activeTab);
         handleLaunchIntent(getIntent());
 
@@ -225,7 +231,8 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
     @Override
     protected void onResume() {
         super.onResume();
-        cachedOffGridInstalled = isOffGridWatchInstalled();
+        cachedOffGridMessagesInstalled = isPackageInstalled(OFFGRID_MESSAGES_PACKAGE);
+        cachedOffGridRadioInstalled = isPackageInstalled(OFFGRID_RADIO_PACKAGE);
         engine.addListener(this);
         LocalWifiPortalServer.get(this).addListener(portalListener);
         VoiceMemoEngine.get(this).addListener(memoWakeListener);
@@ -622,30 +629,45 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         muteAppsContainer.setOrientation(LinearLayout.VERTICAL);
         col.addView(muteAppsContainer, fullWidthLp(dp(8)));
 
-        // Sister App Companion Link: OffGrid Watch (LoRa Mesh)
-        col.addView(makeSectionHeader("Companion Watch App"));
+        // Sister App Companion Links: OffGrid Messages & OffGrid Radio (LoRa Mesh)
+        col.addView(makeSectionHeader("Companion Watch Apps"));
         LinearLayout suiteCard = new LinearLayout(this);
         suiteCard.setOrientation(LinearLayout.VERTICAL);
         suiteCard.setPadding(dp(10), dp(9), dp(10), dp(9));
         styleRounded(suiteCard, C_CARD, dp(12), C_LINE);
 
         TextView sTitle = new TextView(this);
-        sTitle.setText("OffGrid Watch · LoRa Mesh");
+        sTitle.setText("OffGrid Suite · LoRa Mesh");
         sTitle.setTextColor(C_WHITE);
         sTitle.setTextSize(11.5f);
         sTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         suiteCard.addView(sTitle);
 
         TextView sSub = new TextView(this);
-        sSub.setText("Off-grid LoRa messaging with a Heltec V4 radio — no phone or cell service needed.");
+        sSub.setText("Off-grid LoRa messaging & Heltec V4 radio pairing — no phone or cell service needed.");
         sSub.setTextColor(C_MUTED);
         sSub.setTextSize(10f);
         sSub.setPadding(0, dp(2), 0, dp(7));
         suiteCard.addView(sSub);
 
-        offGridBtn = makePillButton("Open OffGrid Watch", C_CARD_HI, C_EMERALD, 11f);
-        offGridBtn.setOnClickListener(v -> launchOrInstallOffGridWatch());
-        suiteCard.addView(offGridBtn);
+        offGridMessagesBtn = makePillButton("Open OffGrid Messages", C_CARD_HI, C_EMERALD, 11f);
+        offGridMessagesBtn.setOnClickListener(v -> launchOrInstallSiblingApp(
+                OFFGRID_MESSAGES_PACKAGE, OFFGRID_MESSAGES_EXTRA_FROM_SUITE, "OffGrid Messages"));
+        suiteCard.addView(offGridMessagesBtn, fullWidthLp(dp(6)));
+
+        offGridRadioBtn = makePillButton("Open OffGrid Radio", C_CARD_HI, C_WHITE, 10.5f);
+        offGridRadioBtn.setOnClickListener(v -> launchOrInstallSiblingApp(
+                OFFGRID_RADIO_PACKAGE, OFFGRID_RADIO_EXTRA_FROM_SUITE, "OffGrid Radio"));
+        suiteCard.addView(offGridRadioBtn, fullWidthLp(0));
+
+        TextView sRadioHint = new TextView(this);
+        sRadioHint.setText("Radio pairing & RF management");
+        sRadioHint.setTextColor(C_DIM);
+        sRadioHint.setTextSize(9.5f);
+        sRadioHint.setGravity(Gravity.CENTER);
+        sRadioHint.setPadding(0, dp(4), 0, 0);
+        suiteCard.addView(sRadioHint);
+
         col.addView(suiteCard, fullWidthLp(dp(8)));
 
         // Diagnostics & Demo Test button
@@ -764,39 +786,41 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         focusActiveScrollView();
     }
 
-    // ------------------------------------------------------------------ Sister App Link (OffGrid Watch)
+    // ------------------------------------------------------------------ Sister App Links (OffGrid Suite)
 
-    private boolean isOffGridWatchInstalled() {
+    private boolean isPackageInstalled(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
         try {
-            return getPackageManager().getLaunchIntentForPackage(OFFGRID_PACKAGE) != null;
+            return getPackageManager().getLaunchIntentForPackage(pkg) != null;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private void launchOrInstallOffGridWatch() {
+    private void launchOrInstallSiblingApp(String pkg, String fromExtraKey, String label) {
         try {
-            Intent launch = getPackageManager().getLaunchIntentForPackage(OFFGRID_PACKAGE);
+            Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                launch.putExtra(OFFGRID_EXTRA_FROM_SUITE, getPackageName());
+                if (fromExtraKey != null && !fromExtraKey.isEmpty()) {
+                    launch.putExtra(fromExtraKey, getPackageName());
+                }
                 startActivity(launch);
                 return;
             }
         } catch (Throwable ignored) {}
 
         try {
-            Intent market = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + OFFGRID_PACKAGE));
-            market.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(market);
+            Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse(FDROID_REPO_URL));
+            web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(web);
         } catch (Throwable e) {
             try {
-                Intent web = new Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://play.google.com/store/apps/details?id=" + OFFGRID_PACKAGE));
-                web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(web);
+                Intent market = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + pkg));
+                market.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(market);
             } catch (Throwable ignored) {
-                toast("Get OffGrid Watch on F-Droid or Play");
+                toast("Get " + label + " at keptlive.github.io/iwear-fdroid");
             }
         }
     }
@@ -1143,9 +1167,13 @@ public final class MainActivity extends Activity implements IosBridgeEngine.List
         autoBtn.setText("Auto: " + (engine.autoReconnect ? "On" : "Off"));
         autoBtn.setTextColor(engine.autoReconnect ? C_EMERALD : C_MUTED);
 
-        offGridBtn.setText(cachedOffGridInstalled ? "Open OffGrid Watch" : "Get OffGrid Watch");
-        offGridBtn.setTextColor(cachedOffGridInstalled ? C_EMERALD : C_CYAN);
-        styleRounded(offGridBtn, C_CARD_HI, dp(16), cachedOffGridInstalled ? C_EMERALD : C_CYAN);
+        offGridMessagesBtn.setText(cachedOffGridMessagesInstalled ? "Open OffGrid Messages" : "Get OffGrid Messages");
+        offGridMessagesBtn.setTextColor(cachedOffGridMessagesInstalled ? C_EMERALD : C_CYAN);
+        styleRounded(offGridMessagesBtn, C_CARD_HI, dp(16), cachedOffGridMessagesInstalled ? C_EMERALD : C_CYAN);
+
+        offGridRadioBtn.setText(cachedOffGridRadioInstalled ? "Open OffGrid Radio" : "Get OffGrid Radio");
+        offGridRadioBtn.setTextColor(cachedOffGridRadioInstalled ? C_WHITE : C_CYAN);
+        styleRounded(offGridRadioBtn, C_CARD_HI, dp(16), C_LINE);
 
         Map<String, String> known = engine.getKnownAppsSnapshot();
         int appsSig = known.hashCode() * 31 + engine.filter.getMutedApps().hashCode();

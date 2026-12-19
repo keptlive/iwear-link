@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build & validate signed Google Play Store Android App Bundle (.aab) for iWear Link Pro v2.0.0.
+# Build & validate signed Google Play Store Android App Bundle (.aab) for iWear Link Pro v2.1.1.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -70,7 +70,7 @@ PYEOF
 
 # 4. Build Android App Bundle (.aab) via Google bundletool
 mkdir -p build
-OUT="build/iwear-link-pro-2.1.0-release.aab"
+OUT="build/iwear-link-pro-2.1.1-release.aab"
 rm -f "$OUT"
 java -jar "$BUNDLETOOL_JAR" build-bundle \
     --modules="$B/base.zip" \
