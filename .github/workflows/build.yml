@@ -1,53 +1,47 @@
-name: Build iWear Link Pro (Wear OS APK & Play AAB)
+name: Build and test
 
 on:
   push:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      BUILD_TOOLS: "35.0.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Run pure-Java host unit tests
+      - name: Android SDK paths
         run: |
-          mkdir -p /tmp/test-out
-          javac -d /tmp/test-out \
-            src/com/iwearlink/watch/AncsProtocol.java \
-            src/com/iwearlink/watch/AmsProtocol.java \
-            src/com/iwearlink/watch/BridgeFilter.java \
-            src/com/iwearlink/watch/HidDescriptor.java \
-            src/com/iwearlink/watch/QrMatrix.java \
-            src/com/iwearlink/watch/MemoStore.java \
-            tests/ProtocolTest.java \
-            tests/HidShutterTest.java \
-            tests/MemoStoreTest.java
-          java -cp /tmp/test-out ProtocolTest
-          java -cp /tmp/test-out HidShutterTest
-          java -cp /tmp/test-out MemoStoreTest
-      - name: Render Play Store 512px icon & Tile preview
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "platforms;android-34" "build-tools;$BUILD_TOOLS" >/dev/null
+          echo "ANDROID_SDK_DIR=$ANDROID_HOME/platforms" >> "$GITHUB_ENV"
+          echo "D8_JAR=$ANDROID_HOME/build-tools/$BUILD_TOOLS/lib/d8.jar" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/$BUILD_TOOLS" >> "$GITHUB_PATH"
+      - name: Fetch Jetpack Wear libraries
+        run: ./scripts/fetch-wear-libs.sh
+      - name: Tests
+        run: ./scripts/run-tests.sh
+      - name: Render icon and tile preview
         run: |
           python3 scripts/render-assets.py
           python3 scripts/render-tile-preview.py
-      - name: Fetch Jetpack Wear libs & build signed APK + Play AAB
+      - name: Builds refuse to run without a signing key
+        run: ./scripts/check-signing.sh
+      - name: Build unsigned APK and AAB
         run: |
-          ./scripts/fetch-wear-libs.sh
-          ANDROID_SDK_DIR="$ANDROID_HOME/platforms" \
-          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" \
-          AAPT_ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar" \
-          D8_JAR="$ANDROID_HOME/build-tools/35.0.0/lib/d8.jar" \
-          PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH" \
-          ./build-apk.sh && ./build-aab.sh
+          UNSIGNED=1 ./build-apk.sh
+          UNSIGNED=1 ./build-aab.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: iwear-link-pro-2.1.1
+          name: iwear-link-pro-unsigned
           path: |
-            build/iwear-link-pro-2.1.1.apk
-            build/iwear-link-pro-2.1.1-release.aab
-            store/icon-512.png
-            res/drawable-nodpi/tile_preview.png
+            build/*.apk
+            build/*.aab

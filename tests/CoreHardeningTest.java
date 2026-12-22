@@ -14,11 +14,7 @@ import java.util.Map;
  * Host JVM unit tests for iWear Link Pro v2.0.0 BLE hardening, backoff scheduler,
  * Galaxy Watch cache/RPA diagnostics, Find-iPhone AMS sequence, and Wear OS Tile/Complication formatting.
  *
- * Run (after compiling src/ against android.jar + libs/*.jar into /tmp/sub1-check):
- *   javac -cp "/tmp/sub1-check:/root/android-sdk/android-35/android.jar:$(echo libs/*.jar | tr ' ' ':')" \
- *         -d /tmp/sub1-check tests/CoreHardeningTest.java
- *   java -cp "/tmp/sub1-check:/root/android-sdk/android-35/android.jar:$(echo libs/*.jar | tr ' ' ':')" \
- *         CoreHardeningTest
+ * Run: ./scripts/run-tests.sh
  */
 public final class CoreHardeningTest {
 

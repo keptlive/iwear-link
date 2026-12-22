@@ -20,7 +20,7 @@ Builds:
     prebuild:
       - ./scripts/fetch-wear-libs.sh
     build:
-      - ./build-apk.sh
+      - UNSIGNED=1 ./build-apk.sh
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags

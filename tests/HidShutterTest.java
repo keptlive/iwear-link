@@ -9,12 +9,7 @@ import java.util.Arrays;
  * Consumer Control & Keyboard input frames, timer/burst bounds, and Classic vs BLE-only
  * device type classification.
  *
- * Run:
- *   javac -cp /root/android-sdk/android-35/android.jar -d /tmp/fix2-check \
- *     src/com/iwearlink/watch/HidDescriptor.java \
- *     src/com/iwearlink/watch/CameraShutterEngine.java \
- *     tests/HidShutterTest.java
- *   java -cp /tmp/fix2-check:/root/android-sdk/android-35/android.jar HidShutterTest
+ * Run: ./scripts/run-tests.sh
  */
 public final class HidShutterTest {
 

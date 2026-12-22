@@ -8,9 +8,16 @@ ANDROID_JAR=${ANDROID_JAR:-$SDK_DIR/android-35/android.jar}
 AAPT_ANDROID_JAR=${AAPT_ANDROID_JAR:-$SDK_DIR/android-34/android.jar}
 D8_JAR=${D8_JAR:-$SDK_DIR/android-15/lib/d8.jar}
 BUNDLETOOL_JAR=${BUNDLETOOL_JAR:-$HOME/.cache/iwear-link/bundletool-all.jar}
-KEYSTORE=${KEYSTORE:-$HOME/.android/iwear-link-upload.keystore}
 KEY_ALIAS=${KEY_ALIAS:-iwear-upload}
-KEY_PASS=${KEY_PASS:-iwearlink}
+
+# Signing. UNSIGNED=1 builds without a key (CI, F-Droid). Otherwise KEYSTORE and KEY_PASS must be set.
+UNSIGNED=${UNSIGNED:-0}
+if [ "$UNSIGNED" != 1 ]; then
+    : "${KEYSTORE:?set KEYSTORE to the upload keystore file, or UNSIGNED=1}"
+    : "${KEY_PASS:?set KEY_PASS to the keystore password, or UNSIGNED=1}"
+    [ -f "$KEYSTORE" ] || { echo "ERROR: keystore not found: $KEYSTORE" >&2; exit 1; }
+    export KEY_PASS
+fi
 
 if [ ! -d "libs" ] || [ -z "$(ls -A libs/*.jar 2>/dev/null)" ]; then
     ./scripts/fetch-wear-libs.sh
@@ -77,17 +84,12 @@ java -jar "$BUNDLETOOL_JAR" build-bundle \
     --output="$OUT"
 
 # 5. Sign .aab with Play upload keystore
-if [ ! -f "$KEYSTORE" ]; then
-    mkdir -p "$(dirname "$KEYSTORE")"
-    keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
-        -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-        -dname "CN=iWear Link, O=iWear Link" >/dev/null 2>&1
-    echo "Created release upload keystore at $KEYSTORE (BACK THIS FILE UP FOR GOOGLE PLAY!)"
+if [ "$UNSIGNED" != 1 ]; then
+    jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
+        -keystore "$KEYSTORE" -storepass:env KEY_PASS -keypass:env KEY_PASS \
+        "$OUT" "$KEY_ALIAS" >/dev/null
+    jarsigner -verify "$OUT" >/dev/null
 fi
-
-jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
-    -keystore "$KEYSTORE" -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
-    "$OUT" "$KEY_ALIAS" >/dev/null
 
 # 6. Validate bundle integrity
 java -jar "$BUNDLETOOL_JAR" validate --bundle="$OUT"
