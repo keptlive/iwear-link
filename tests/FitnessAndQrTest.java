@@ -27,13 +27,7 @@ import java.util.concurrent.TimeUnit;
  *  - FitnessTrackerEngine math (Haversine, pace), GPX 1.1 XML, CSV, and JSON round-trip
  *  - LocalWifiPortalServer token authentication and path-traversal filename validation
  *
- * Run:
- *   javac -source 17 -target 17 -cp /root/android-sdk/android-35/android.jar -d /tmp/sub3-test \
- *     src/com/iwearlink/watch/QrMatrix.java \
- *     src/com/iwearlink/watch/FitnessTrackerEngine.java \
- *     src/com/iwearlink/watch/LocalWifiPortalServer.java \
- *     tests/FitnessAndQrTest.java
- *   java -cp /tmp/sub3-test FitnessAndQrTest
+ * Run: ./scripts/run-tests.sh
  */
 public final class FitnessAndQrTest {
 

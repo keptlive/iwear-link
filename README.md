@@ -16,12 +16,16 @@ Standalone Wear OS smartwatch suite for iPhone users — **zero iOS companion ap
 # 1. Fetch Jetpack Wear OS Tiles + Watch Face Complications JARs
 ./scripts/fetch-wear-libs.sh
 
-# 2. Build signed standalone Wear OS APK (for direct ADB sideloading)
-./build-apk.sh
+# 2. Run the host tests
+./scripts/run-tests.sh
 
-# 3. Build & validate signed Google Play App Bundle (.aab)
-./build-aab.sh
+# 3. Build signed standalone Wear OS APK (for direct ADB sideloading)
+KEYSTORE=/path/to/upload.keystore KEY_PASS=... ./build-apk.sh
+
+# 4. Build & validate signed Google Play App Bundle (.aab)
+KEYSTORE=/path/to/upload.keystore KEY_PASS=... ./build-aab.sh
 ```
 
-## Keystore Reminder
-Back up `/root/.android/iwear-link-upload.keystore` (`alias=iwear-upload`) safely before uploading your `.aab` to Google Play Console.
+## Signing
+`KEYSTORE` and `KEY_PASS` are required; `KEY_ALIAS` defaults to `iwear-upload`. The scripts never create a key.
+`UNSIGNED=1 ./build-apk.sh` builds without one. Back up the upload keystore: Google Play needs the same key for every release.

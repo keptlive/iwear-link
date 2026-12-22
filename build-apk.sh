@@ -7,9 +7,16 @@ SDK_DIR=${ANDROID_SDK_DIR:-$HOME/android-sdk}
 ANDROID_JAR=${ANDROID_JAR:-$SDK_DIR/android-35/android.jar}
 AAPT_ANDROID_JAR=${AAPT_ANDROID_JAR:-$SDK_DIR/android-34/android.jar}
 D8_JAR=${D8_JAR:-$SDK_DIR/android-15/lib/d8.jar}
-KEYSTORE=${KEYSTORE:-$HOME/.android/iwear-link-upload.keystore}
 KEY_ALIAS=${KEY_ALIAS:-iwear-upload}
-KEY_PASS=${KEY_PASS:-iwearlink}
+
+# Signing. UNSIGNED=1 builds without a key (CI, F-Droid). Otherwise KEYSTORE and KEY_PASS must be set.
+UNSIGNED=${UNSIGNED:-0}
+if [ "$UNSIGNED" != 1 ]; then
+    : "${KEYSTORE:?set KEYSTORE to the upload keystore file, or UNSIGNED=1}"
+    : "${KEY_PASS:?set KEY_PASS to the keystore password, or UNSIGNED=1}"
+    [ -f "$KEYSTORE" ] || { echo "ERROR: keystore not found: $KEYSTORE" >&2; exit 1; }
+    export KEY_PASS
+fi
 
 if [ ! -d "libs" ] || [ -z "$(ls -A libs/*.jar 2>/dev/null)" ]; then
     ./scripts/fetch-wear-libs.sh
@@ -44,17 +51,13 @@ java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 30 \
 (cd "$B/dex" && aapt add -f ../app.unsigned.apk classes*.dex >/dev/null)
 zipalign -f -p 4 "$B/app.unsigned.apk" "$B/app.aligned.apk"
 
-if [ ! -f "$KEYSTORE" ]; then
-    mkdir -p "$(dirname "$KEYSTORE")"
-    keytool -genkeypair -keystore "$KEYSTORE" -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
-        -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-        -dname "CN=iWear Link, O=iWear Link" >/dev/null 2>&1
-    echo "Created release upload keystore at $KEYSTORE (BACK THIS FILE UP FOR GOOGLE PLAY!)"
-fi
-
 mkdir -p build
 OUT="build/iwear-link-pro-2.1.1.apk"
-apksigner sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KEY_PASS" \
-    --out "$OUT" "$B/app.aligned.apk"
-apksigner verify "$OUT"
+if [ "$UNSIGNED" = 1 ]; then
+    cp -f "$B/app.aligned.apk" "$OUT"
+else
+    apksigner sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_PASS \
+        --out "$OUT" "$B/app.aligned.apk"
+    apksigner verify "$OUT"
+fi
 echo "BUILT_WEAR_APK: $OUT ($(stat -c %s "$OUT") bytes)"
